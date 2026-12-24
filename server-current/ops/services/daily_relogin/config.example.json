@@ -1,0 +1,15 @@
+{
+  "free_group_name": "free分组",
+  "free_group_id": null,
+  "banned_group_name": "已封号",
+  "banned_group_id": null,
+  "model_sync_enabled": true,
+  "model_sync_apply": true,
+  "quarantine_proxy_cleanup_enabled": true,
+  "relogin_engine_mode": "v2_inplace",
+  "max_concurrency": 2,
+  "extra_403_attempts": 1,
+  "allow_upstream_id_change": true,
+  "max_runtime_seconds": 3600,
+  "quiet_when_idle": true
+}

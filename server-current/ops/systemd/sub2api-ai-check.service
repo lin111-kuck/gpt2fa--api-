@@ -1,0 +1,15 @@
+[Unit]
+Description=Sub2API Hourly AI Read-Only Health Check (OpenCode)
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+WorkingDirectory=/opt/sub2api-ops/current/services/health_check
+Environment=PYTHONPATH=/opt/sub2api-ops/current
+Environment=SUB2API_OPS_ROOT=/opt/sub2api-ops/current
+Environment=SUB2API_OPS_ENV=/etc/sub2api-ops/secrets.env
+StandardInput=null
+TimeoutStartSec=260
+ExecStart=/opt/sub2api-ops/current/services/health_check/run_check.sh

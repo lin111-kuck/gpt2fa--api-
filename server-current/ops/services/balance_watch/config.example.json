@@ -1,0 +1,10 @@
+{
+  "enabled": true,
+  "threshold": 5.0,
+  "critical_threshold": 1.0,
+  "probe_max_age_days": 7,
+  "repeat_reminder_hours": 12,
+  "rate_watch_enabled": true,
+  "upstream_error_watch_enabled": true,
+  "qq_target_group_id": 1108970818
+}

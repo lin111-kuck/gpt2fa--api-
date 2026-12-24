@@ -1,0 +1,18 @@
+{
+  "enabled": true,
+  "interface": "",
+  "host_label": "",
+  "bandwidth_cap_mbps": 150,
+  "tx_cap_mbps": 150,
+  "rx_cap_mbps": 150,
+  "threshold_pct": 85,
+  "sample_interval_seconds": 5,
+  "cycle_seconds": 55,
+  "window_seconds": 180,
+  "min_window_samples": 12,
+  "saturation_ratio_pct": 50,
+  "recovery_ratio_pct": 20,
+  "cooldown_minutes": 20,
+  "notify_recovery": true,
+  "qq_target_group_id": 1108970818
+}
