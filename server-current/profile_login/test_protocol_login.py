@@ -222,9 +222,11 @@ class ProtocolTests(unittest.TestCase):
             if path == '/api/accounts/email-otp/resend':
                 return Response({})
             if path == '/oauth/token':
+                selected = next((opts['json']['workspace_id'] for _, url, opts in reversed(session.calls)
+                                 if urlsplit(url).path == '/api/accounts/workspace/select'), 'account-test')
                 return Response(dict(access_token=jwt({'email': EMAIL}), refresh_token='refresh-private',
                     id_token=jwt({'email': EMAIL, 'aud': protocol.CLIENT_ID,
-                                  'https://api.openai.com/auth': {'chatgpt_account_id': 'account-test'}}), expires_in=3600))
+                                  'https://api.openai.com/auth': {'chatgpt_account_id': selected}}), expires_in=3600))
             raise AssertionError('Unexpected fixture request ' + method + ' ' + path)
         session = FakeSession(action)
         def sentinel(name):
@@ -345,13 +347,69 @@ class ProtocolTests(unittest.TestCase):
                 self.assertNotIn('/api/accounts/workspace/select', paths)
                 self.assertNotIn('/oauth/token', paths)
 
-    def test_unique_personal_workspace_is_selected_among_teams(self):
+    def test_work_workspace_is_preferred_over_personal_in_any_order(self):
+        for kind in ('team', 'business', 'enterprise', 'organization', 'org', 'edu', ' TEAM '):
+            for personal_first in (True, False):
+                with self.subTest(kind=kind, personal_first=personal_first):
+                    workspaces = [{'id': 'work-fixture', 'kind': kind},
+                                  {'id': 'personal-fixture', 'kind': 'personal'}]
+                    flow, session, _ = self.workspace_flow(workspaces[::-1] if personal_first else workspaces)
+                    credential = flow.run()
+                    submitted = next(opts['json'] for _, url, opts in session.calls
+                                     if urlsplit(url).path == '/api/accounts/workspace/select')
+                    self.assertEqual(submitted, {'workspace_id': 'work-fixture'})
+                    self.assertEqual(credential['account_id'], 'work-fixture')
+
+    def test_multiple_work_workspaces_do_not_fall_back_to_personal(self):
         flow, session, _ = self.workspace_flow([
-            {'id': 'team-one', 'kind': 'team'}, {'id': 'personal-fixture', 'kind': 'personal'}])
-        flow.run()
-        submitted = next(opts['json'] for _, url, opts in session.calls
-                         if urlsplit(url).path == '/api/accounts/workspace/select')
-        self.assertEqual(submitted, {'workspace_id': 'personal-fixture'})
+            {'id': 'one', 'kind': 'team'}, {'id': 'two', 'kind': 'business'},
+            {'id': 'personal-fixture', 'kind': 'personal'}])
+        with self.assertRaises(protocol.ProtocolError) as error:
+            flow.run()
+        self.assertEqual(error.exception.code, 'workspace_selection_required')
+        self.assertFalse(any('/workspace/select' in url for _, url, _ in session.calls))
+
+    def test_explicit_workspace_takes_precedence_and_missing_pin_stops(self):
+        workspaces = [{'id': 'work', 'kind': 'team'}, {'id': 'personal', 'kind': 'personal'}]
+        self.assertEqual(protocol.choose_workspace(workspaces, 'personal')['id'], 'personal')
+        with self.assertRaises(protocol.ProtocolError) as error:
+            protocol.choose_workspace(workspaces, 'missing')
+        self.assertEqual(error.exception.code, 'workspace_not_found')
+
+    def test_unknown_workspaces_are_not_classified_by_name_or_list_order(self):
+        with self.assertRaises(protocol.ProtocolError) as error:
+            protocol.choose_workspace([{'id': 'unknown', 'name': 'Business'},
+                                       {'id': 'personal', 'kind': 'personal'}])
+        self.assertEqual(error.exception.code, 'workspace_selection_required')
+
+    def test_selected_workspace_must_match_oauth_account(self):
+        flow, _, _, _ = self.setup_flow()
+        flow.selected_workspace = {'id': 'different-account', 'kind': 'team'}
+        with self.assertRaises(protocol.ProtocolError) as error:
+            flow.exchange('code-private')
+        self.assertEqual(error.exception.code, 'workspace_mismatch')
+
+    def test_work_workspace_returning_free_is_rejected(self):
+        flow, session, _, _ = self.setup_flow()
+        flow.selected_workspace = {'id': 'account-test', 'kind': 'team'}
+        original = session.action
+        def action(method, path, options):
+            response = original(method, path, options)
+            if path == '/oauth/token':
+                response.data['id_token'] = jwt({'email': EMAIL, 'aud': protocol.CLIENT_ID,
+                    'https://api.openai.com/auth': {'chatgpt_account_id': 'account-test',
+                                                   'chatgpt_plan_type': 'free'}})
+            return response
+        session.action = action
+        with self.assertRaises(protocol.ProtocolError) as error:
+            flow.exchange('code-private')
+        self.assertEqual(error.exception.code, 'workspace_plan_mismatch')
+
+    def test_flow_passes_explicit_workspace_to_selection(self):
+        flow, _, _ = self.workspace_flow([
+            {'id': 'work', 'kind': 'team'}, {'id': 'personal', 'kind': 'personal'}])
+        flow.expected_workspace = 'personal'
+        self.assertEqual(flow.run()['account_id'], 'personal')
 
     def test_429_stops_before_totp_and_is_not_retried(self):
         flow, session, _, _ = self.setup_flow(password_result=Response({'error': {'code': 'rate_limit_exceeded'}}, 429))

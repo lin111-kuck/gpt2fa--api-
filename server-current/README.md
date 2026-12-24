@@ -2,6 +2,8 @@
 
 本目录保存从生产服务器当前运行目录取得的源码，不包含账号资料、密码、2FA、OAuth令牌或生产私密配置。
 
+当前开发分支已修改工作区选择逻辑，详情见仓库根目录 `WORKSPACE_SELECTION.md`。`DEPLOYED_SOURCE_MANIFEST.json` 保留修改前的生产快照信息。
+
 - `login_engine/`：当前基础登录引擎。
 - `profile_login/`：当前零点补登适配器。
 - `ops/`：当前统一运维组件源码，包含每日补登。

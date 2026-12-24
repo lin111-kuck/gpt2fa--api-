@@ -737,12 +737,13 @@ def load_protocol(root: Path) -> SimpleNamespace:
             raise WorkerError("email OTP verification failed")
         # OpenAI can return workspaces in the OTP JSON without setting the
         # oai-client-auth-session cookie expected by Turb's next step.
-        workspace_id = _workspace_id_from_auth_payload(_resp_json(response))
-        if workspace_id:
-            session._sub2api_workspace_id = workspace_id
+        # Resolve after OTP succeeds, outside the OTP retry loop. Workspace
+        # ambiguity must not trigger another verification email.
+        session._sub2api_workspace_payload = _resp_json(response)
 
     def select_workspace_and_get_callback(session: Any, state: str) -> str:
-        workspace_id = str(getattr(session, "_sub2api_workspace_id", "") or "").strip()
+        workspace_id = _workspace_id_from_auth_payload(
+            getattr(session, "_sub2api_workspace_payload", None))
         if not workspace_id:
             return _select_workspace_and_get_callback(session, state)
         response = _post_json(
@@ -887,12 +888,16 @@ def _workspace_id_from_auth_payload(payload: Any) -> str:
     workspaces = auth_session.get("workspaces")
     if not isinstance(workspaces, list):
         return ""
-    for workspace in workspaces:
-        if isinstance(workspace, dict):
-            workspace_id = str(workspace.get("id") or "").strip()
-            if workspace_id:
-                return workspace_id
-    return ""
+    valid = [w for w in workspaces if isinstance(w, dict)
+             and isinstance(w.get("id"), str) and w["id"].strip()]
+    if not valid:
+        return ""
+    work_kinds = {"team", "business", "enterprise", "edu", "organization", "org"}
+    work = [w for w in valid if str(w.get("kind") or "").strip().lower() in work_kinds]
+    choices = work or valid
+    if len(choices) != 1:
+        raise WorkerError("workspace_selection_required: specify a workspace before continuing")
+    return choices[0]["id"].strip()
 
 
 def _email_submission_state(payload: Any) -> tuple[str, str]:

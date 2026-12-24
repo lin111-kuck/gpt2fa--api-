@@ -220,6 +220,28 @@ def network_details(fingerprint, phase):
     return details
 
 
+WORKSPACE_KINDS = frozenset(('team', 'business', 'enterprise', 'edu', 'organization', 'org'))
+
+
+def choose_workspace(workspaces, expected_workspace=''):
+    """Prefer a unique work workspace; an explicit workspace always wins."""
+    valid = [w for w in workspaces if isinstance(w, dict)
+             and isinstance(w.get('id'), str) and w['id'].strip()]
+    if not valid:
+        raise ProtocolError('授权页面未返回工作区信息，请在浏览器核查', 'workspace_data_missing')
+    if expected_workspace:
+        choices = [w for w in valid if w['id'] == expected_workspace]
+        if not choices:
+            raise ProtocolError('指定的工作区不在当前授权列表中', 'workspace_not_found')
+    else:
+        work = [w for w in valid if str(w.get('kind') or '').strip().lower() in WORKSPACE_KINDS]
+        choices = work or valid
+    if len(choices) != 1:
+        raise ProtocolError('授权页面存在多个可选工作区，请指定工作区或在浏览器选择',
+                            'workspace_selection_required')
+    return choices[0]
+
+
 class LoginFlow:
     def __init__(self, entry, session, fingerprint, mailbox=None, timeout=600,
                  mail_timeout=180, stop_event=None, on_step=None, sentinel=None,
@@ -240,6 +262,7 @@ class LoginFlow:
         self.last_url = AUTH + '/log-in'
         self.navigation_started = False
         self.auth_session = {}
+        self.selected_workspace = {}
         self.session.cookies.set('oai-did', self.device_id, domain='auth.openai.com', path='/')
 
     def remaining(self):
@@ -531,14 +554,10 @@ class LoginFlow:
                     continue
                 if not workspaces:
                     raise ProtocolError('授权页面未返回工作区信息，请在浏览器核查', 'workspace_data_missing')
-                personal = [w for w in workspaces if w.get('kind') in ('personal', 'individual')]
-                choices = ([w for w in workspaces if w['id'] == self.expected_workspace]
-                           if self.expected_workspace else personal or workspaces)
-                if len(choices) != 1:
-                    raise ProtocolError('授权页面存在多个可选工作区，请在浏览器选择', 'workspace_selection_required')
+                self.selected_workspace = choose_workspace(workspaces, self.expected_workspace)
                 self.last_url = target or AUTH + '/sign-in-with-chatgpt/codex/consent'
                 self.event('workspace_selected')
-                data = self.post('/api/accounts/workspace/select', {'workspace_id': choices[0]['id']})
+                data = self.post('/api/accounts/workspace/select', {'workspace_id': self.selected_workspace['id']})
             elif target:
                 data = self.navigate(target)
             else:
@@ -564,6 +583,12 @@ class LoginFlow:
         auth = claims.get('https://api.openai.com/auth') or {}
         if not isinstance(auth, dict) or not auth.get('chatgpt_account_id'):
             raise ProtocolError('OAuth token 缺少 ChatGPT account ID')
+        selected = self.selected_workspace
+        if selected and auth['chatgpt_account_id'] != selected['id']:
+            raise ProtocolError('OAuth 返回的账户与选中工作区不一致', 'workspace_mismatch')
+        if (str(selected.get('kind') or '').strip().lower() in WORKSPACE_KINDS
+                and str(auth.get('chatgpt_plan_type') or '').lower() == 'free'):
+            raise ProtocolError('工作区授权意外返回 Free 套餐，未接受凭据', 'workspace_plan_mismatch')
         credential = {k: tokens[k] for k in ('access_token', 'refresh_token', 'id_token')}
         credential.update(type='codex', email=self.entry.email, client_id=CLIENT_ID,
                           account_id=auth['chatgpt_account_id'], chatgpt_account_id=auth['chatgpt_account_id'])

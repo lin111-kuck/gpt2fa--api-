@@ -186,6 +186,25 @@ class OpenAIOAuthReauthWorkerTest(unittest.TestCase):
             with self.subTest(payload=payload):
                 self.assertEqual(_workspace_id_from_auth_payload(payload), "")
 
+    def test_work_workspace_is_preferred_over_personal(self):
+        for kind in ('team', 'business', 'enterprise', 'edu', 'organization', 'org', ' TEAM '):
+            for personal_first in (True, False):
+                with self.subTest(kind=kind, personal_first=personal_first):
+                    workspaces = [{'id': 'work', 'kind': kind}, {'id': 'personal', 'kind': 'personal'}]
+                    self.assertEqual(_workspace_id_from_auth_payload({'oai-client-auth-session': {
+                        'workspaces': workspaces[::-1] if personal_first else workspaces}}), 'work')
+
+    def test_ambiguous_workspaces_stop_instead_of_selecting_first_or_free(self):
+        for workspaces in ([{'id': 'one', 'kind': 'team'}, {'id': 'two', 'kind': 'business'},
+                            {'id': 'personal', 'kind': 'personal'}],
+                           [{'id': 'unknown', 'name': 'Business'}, {'id': 'personal', 'kind': 'personal'}]):
+            with self.subTest(workspaces=workspaces), self.assertRaisesRegex(WorkerError, 'workspace_selection_required'):
+                _workspace_id_from_auth_payload({'oai-client-auth-session': {'workspaces': workspaces}})
+
+    def test_personal_only_workspace_remains_supported(self):
+        self.assertEqual(_workspace_id_from_auth_payload({'oai-client-auth-session': {
+            'workspaces': [{'id': 'personal', 'kind': 'individual'}]}}), 'personal')
+
     def test_bootstrap_reports_safe_endpoint_instead_of_circuit_cooldown(self):
         self.assertEqual(
             _safe_openai_endpoint("https://example.com/secret?state=secret"),
