@@ -5,6 +5,7 @@
 ## 选择规则
 
 1. Profile 登录显式传入 `expected_workspace` 时，按 ID 精确选择；找不到即停止。
+   同时使用 Codex 官方登录支持的 `allowed_workspace_id` 授权参数，授权直接回调时也校验返回的账户 ID，防止跳过工作区选择后忽略指定值。
 2. 未指定 ID 时，优先选择唯一的团队工作区。根据上游 `kind` 字段识别 `team`、`business`、`enterprise`、`edu`、`organization`、`org`，不根据名称猜测。
 3. 只有一个个人工作区时，继续支持个人账户登录。
 4. 存在多个团队工作区，或剩余候选无法唯一确定时，返回 `workspace_selection_required`。不会退回个人 Free 工作区，也不会按列表顺序任选。

@@ -405,6 +405,24 @@ class ProtocolTests(unittest.TestCase):
             flow.exchange('code-private')
         self.assertEqual(error.exception.code, 'workspace_plan_mismatch')
 
+    def test_native_workspace_restriction_survives_direct_callback(self):
+        mailbox = Mock()
+        mailbox.wait_code.return_value = '654321'
+        flow, session, _, _ = self.setup_flow(mailbox=mailbox)
+        flow.expected_workspace = 'account-test'
+        self.assertEqual(flow.run()['account_id'], 'account-test')
+        authorize = next(url for _, url, _ in session.calls if urlsplit(url).path == '/oauth/authorize')
+        self.assertEqual(parse_qs(urlsplit(authorize).query)['allowed_workspace_id'], ['account-test'])
+
+    def test_direct_callback_cannot_ignore_explicit_workspace(self):
+        mailbox = Mock()
+        mailbox.wait_code.return_value = '654321'
+        flow, _, _, _ = self.setup_flow(mailbox=mailbox)
+        flow.expected_workspace = 'required-workspace'
+        with self.assertRaises(protocol.ProtocolError) as error:
+            flow.run()
+        self.assertEqual(error.exception.code, 'workspace_mismatch')
+
     def test_flow_passes_explicit_workspace_to_selection(self):
         flow, _, _ = self.workspace_flow([
             {'id': 'work', 'kind': 'team'}, {'id': 'personal', 'kind': 'personal'}])

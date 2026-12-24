@@ -497,6 +497,8 @@ class LoginFlow:
                       scope='openid email profile offline_access', state=self.state,
                       code_challenge=challenge, code_challenge_method='S256', prompt='login',
                       id_token_add_organizations='true', codex_cli_simplified_flow='true')
+        if self.expected_workspace:
+            params['allowed_workspace_id'] = self.expected_workspace
         data = self.navigate(AUTH + '/oauth/authorize?' + urlencode(params))
         counts = {}
         for _ in range(24):
@@ -584,7 +586,8 @@ class LoginFlow:
         if not isinstance(auth, dict) or not auth.get('chatgpt_account_id'):
             raise ProtocolError('OAuth token 缺少 ChatGPT account ID')
         selected = self.selected_workspace
-        if selected and auth['chatgpt_account_id'] != selected['id']:
+        required_workspace = self.expected_workspace or selected.get('id')
+        if required_workspace and auth['chatgpt_account_id'] != required_workspace:
             raise ProtocolError('OAuth 返回的账户与选中工作区不一致', 'workspace_mismatch')
         if (str(selected.get('kind') or '').strip().lower() in WORKSPACE_KINDS
                 and str(auth.get('chatgpt_plan_type') or '').lower() == 'free'):
