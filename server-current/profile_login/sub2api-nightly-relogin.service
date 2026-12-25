@@ -1,0 +1,12 @@
+[Unit]
+Description=Sub2API midnight error OAuth recovery inspection
+After=network-online.target sub2api-profile-login.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/sub2api-login/current/.venv/bin/python -B /opt/sub2api-profile-login/current/nightly.py
+UMask=0077
+TimeoutStartSec=1800
+NoNewPrivileges=true
+PrivateTmp=true

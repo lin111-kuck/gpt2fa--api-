@@ -1,0 +1,19 @@
+# Never commit live credentials, runtime state, or full account backups
+.env
+secrets.env
+config.json
+opencode.json
+cmd_config.json
+latest_snapshot.json
+latest*.json
+state.json
+events.jsonl
+progress.jsonl
+run-state.json
+__pycache__/
+*.py[cod]
+*.bak*
+backups/
+deleted-backups/
+.venv/
+*.log

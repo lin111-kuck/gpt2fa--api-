@@ -1,0 +1,22 @@
+[Unit]
+Description=Sub2API IP profile protocol login adapter
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+User=sub2api-login
+Group=sub2api-login
+EnvironmentFile=/etc/sub2api-login/profile.env
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/opt/sub2api-login/current/.venv/bin/python -B /opt/sub2api-profile-login/current/profile_service.py
+Restart=on-failure
+RestartSec=10
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/sub2api-profile-login
+
+[Install]
+WantedBy=multi-user.target

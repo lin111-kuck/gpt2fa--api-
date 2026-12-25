@@ -1,0 +1,10 @@
+[Unit]
+Description=Run Sub2API Error Burst Monitor every minute
+
+[Timer]
+OnCalendar=minutely
+AccuracySec=2s
+Persistent=false
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,14 @@
+[Unit]
+Description=Sub2API 1-Minute Proxy Watchdog and Load-Balanced Failover
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/sub2api-ops/current/services/proxy_watchdog
+Environment=PYTHONPATH=/opt/sub2api-ops/current
+Environment=SUB2API_OPS_ROOT=/opt/sub2api-ops/current
+Environment=SUB2API_OPS_ENV=/etc/sub2api-ops/secrets.env
+ExecStart=/usr/bin/python3 /opt/sub2api-ops/current/services/proxy_watchdog/watchdog.py
+TimeoutStartSec=180
+Nice=5

@@ -1,0 +1,10 @@
+[Unit]
+Description=Run Sub2API Server Bandwidth Saturation Monitor every minute
+
+[Timer]
+OnCalendar=minutely
+AccuracySec=2s
+Persistent=false
+
+[Install]
+WantedBy=timers.target

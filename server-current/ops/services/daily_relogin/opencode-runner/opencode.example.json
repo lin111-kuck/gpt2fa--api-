@@ -1,0 +1,26 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "instructions": [
+    "/opt/sub2api-daily-relogin/skills/skills/sub2api-account-ops/SKILL.md",
+    "/opt/sub2api-daily-relogin/skills/skills/sub2api-account-ops/references/accounts-and-api.md",
+    "/opt/sub2api-ops/current/services/daily_relogin/DAILY_REPORT_RULES.md"
+  ],
+  "permission": {
+    "*": "deny"
+  },
+  "provider": {
+    "sub2api-local": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Sub2API Local",
+      "options": {
+        "baseURL": "http://127.0.0.1:8080/v1",
+        "apiKey": "{env:SUB2API_CHECK_API_KEY}"
+      },
+      "models": {
+        "gpt-6.1-terra": {
+          "name": "GPT-6.1 Terra"
+        }
+      }
+    }
+  }
+}

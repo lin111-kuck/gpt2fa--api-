@@ -31,3 +31,7 @@ Linux 依赖见 `requirements-local.txt`。旧版浏览器流程的额外依赖�
 ## 来源与许可
 
 保留的组件来源、改动和许可说明见 [login_vendor/SOURCE.md](login_vendor/SOURCE.md)。协议组件及注明 SPDX 标识的新模块使用 AGPL-3.0-only，完整许可见 [login_vendor/LICENSE](login_vendor/LICENSE)；相关 MIT 声明保留在 [login_vendor/TURB_LICENSE](login_vendor/TURB_LICENSE)。
+
+## 当前服务器源码
+
+当前部署版本已单独保存在 [server-current/](server-current/README.md)，包括基础登录引擎、零点补登适配器、运维源码和补登 worker。逐文件来源与哈希见该目录中的 manifest。

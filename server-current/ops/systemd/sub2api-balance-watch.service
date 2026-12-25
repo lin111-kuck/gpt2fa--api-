@@ -1,0 +1,16 @@
+[Unit]
+Description=Sub2API 5-Minute Upstream Account Low Balance Monitor
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+WorkingDirectory=/opt/sub2api-ops/current/services/balance_watch
+Environment=PYTHONPATH=/opt/sub2api-ops/current
+Environment=SUB2API_OPS_ROOT=/opt/sub2api-ops/current
+Environment=SUB2API_OPS_ENV=/etc/sub2api-ops/secrets.env
+StandardInput=null
+TimeoutStartSec=45
+Nice=5
+ExecStart=/usr/bin/python3 /opt/sub2api-ops/current/services/balance_watch/balance_watch.py

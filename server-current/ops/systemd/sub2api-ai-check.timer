@@ -1,0 +1,11 @@
+[Unit]
+Description=Run Sub2API Hourly AI Health Check
+
+[Timer]
+OnCalendar=hourly
+RandomizedDelaySec=15
+Persistent=true
+Unit=sub2api-ai-check.service
+
+[Install]
+WantedBy=timers.target
