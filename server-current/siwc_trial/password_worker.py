@@ -3,13 +3,15 @@ import json
 import os
 from pathlib import Path
 import re
+import selectors
 import shutil
 import subprocess
 import tempfile
+import time
 
 from official_bind import Handoff, validate_callback
 
-STAGES={'navigate','username','password','totp','workspace','continue','siwc_login'}
+STAGES={'navigate','username','password','totp','workspace','continue','siwc_login','email'}
 
 
 def prepare_password_runtime(authorize, directory):
@@ -55,6 +57,9 @@ def diagnostic(raw, returncode):
         (r'SIWC_AUTH_URL_INVALID|SIWC_CALLBACK_INVALID','invalid_auth_url_or_callback'),
         (r'Password was rejected','password_rejected'),
         (r'2FA key was rejected','totp_rejected'),
+        (r'SIWC_MAILBOX_REQUIRED','mailbox_required'),
+        (r'SIWC_EMAIL_OTP_TIMEOUT','mailbox_new_code_timeout'),
+        (r'wrong_email_otp_code|SIWC_EMAIL_OTP_INVALID','email_otp_rejected'),
         (r'\b403\b|Forbidden|Cloudflare|PROXY_RISK_CONTROL','siwc_official_security_verification_required'),
         (r'\b429\b|Too Many Requests','siwc_official_rate_limited'),
         (r'SIWC_INTERACTION_REQUIRED','browser_interaction_required'),
@@ -70,6 +75,46 @@ def diagnostic(raw, returncode):
     return {'returncode':returncode,'reason':code,'events':events[:100]}
 
 
+def run_worker(args, directory, env, mailbox, atomic):
+    started=time.time()
+    process=subprocess.Popen(args,cwd=directory,env=env,stdin=subprocess.DEVNULL,
+                             stdout=subprocess.PIPE,stderr=subprocess.STDOUT,bufsize=0)
+    selector=selectors.DefaultSelector();selector.register(process.stdout,selectors.EVENT_READ)
+    captured=bytearray();handled=False;deadline=time.monotonic()+600
+    try:
+        while time.monotonic()<deadline:
+            for key,_ in selector.select(timeout=.2):
+                chunk=os.read(key.fileobj.fileno(),16384)
+                if not chunk:selector.unregister(key.fileobj);break
+                captured.extend(chunk)
+                if len(captured)>2*1024*1024:raise Handoff('password_worker_output_limit')
+            request=directory/'email-request.json'
+            if request.exists() and not handled:
+                if mailbox is None:raise Handoff('mailbox_required')
+                value=json.loads(request.read_text())
+                issued=value.get('issued_after')
+                if (value.get('stage')!='email' or type(issued) not in (int,float)
+                        or issued<started-5 or issued>time.time()+5):
+                    raise Handoff('invalid_mailbox_request')
+                handled=True
+                try:code=mailbox.wait_code(issued,timeout=120)
+                except Exception:raise Handoff('mailbox_new_code_unavailable') from None
+                if not re.fullmatch(r'\d{6}',code):raise Handoff('invalid_mailbox_code')
+                atomic(directory/'email-code.json',{'code':code})
+                code=None
+            if process.poll() is not None and not selector.get_map():break
+        else:raise Handoff('password_worker_timeout')
+        return process.wait(timeout=10),captured.decode('utf8','replace')
+    finally:
+        selector.close()
+        if process.poll() is None:
+            process.terminate()
+            try:process.wait(timeout=10)
+            except subprocess.TimeoutExpired:process.kill();process.wait()
+        process.stdout.close()
+        captured.clear()
+
+
 def password_callback(authorize, rec, entry, proxy, auth_url, transport_python):
     root=authorize.work(rec)
     python=Path(transport_python)
@@ -78,6 +123,14 @@ def password_callback(authorize, rec, entry, proxy, auth_url, transport_python):
     check=subprocess.run([str(python),'-c','import curl_cffi'],capture_output=True,timeout=15)
     if check.returncode:
         raise Handoff('password_runtime_dependency_missing')
+    mailbox=None
+    if entry.mail_url:
+        from mailbox_api import MailboxAPI
+        mailbox=MailboxAPI(entry.mail_url,entry.email)
+        try:mailbox.snapshot(timeout=12)
+        except Exception:
+            mailbox.close()
+            raise Handoff('mailbox_snapshot_failed') from None
     with tempfile.TemporaryDirectory(prefix='password-',dir=root) as directory:
         directory=Path(directory)
         script=prepare_password_runtime(authorize,directory)
@@ -86,19 +139,20 @@ def password_callback(authorize, rec, entry, proxy, auth_url, transport_python):
         env.update(OPENAI_SIWC_AUTH_URL=auth_url,OPENAI_SIWC_EXPECTED_WORKSPACE=rec['workspace'],
                    CHATGPT_LOGIN_PASSWORD=entry.password,CHATGPT_TOTP_SECRET=entry.mfa_secret,
                    CHATGPT_PROXY_URL=proxy,CHATGPT_PROXY_MAX_ATTEMPTS='1',
-                   TOSUB2_PYTHON=str(python),NODE_EXECUTABLE=authorize.NODE)
+                   TOSUB2_PYTHON=str(python),NODE_EXECUTABLE=authorize.NODE,
+                   OPENAI_SIWC_OTP_IPC=str(directory) if mailbox else '')
         try:
-            p=subprocess.run([authorize.NODE,str(script),'--email',entry.email,'--output-mode','sub2api',
+            returncode,raw=run_worker([authorize.NODE,str(script),'--email',entry.email,'--output-mode','sub2api',
                               '--sub2api-out',str(out),'--sub2api-name','siwc-isolated-trial'],
-                             cwd=directory,env=env,stdin=subprocess.DEVNULL,
-                             capture_output=True,text=True,timeout=600)
+                              directory,env,mailbox,authorize.pilot.atomic)
         finally:
             env.clear()
-        report=diagnostic(p.stdout+'\n'+p.stderr,p.returncode)
-        if not p.returncode and not out.exists():
+            if mailbox:mailbox.close()
+        report=diagnostic(raw,returncode)
+        if not returncode and not out.exists():
             report['reason']='password_callback_file_missing'
         authorize.pilot.atomic(root/'password-diagnostic.json',report)
-        if p.returncode or not out.exists():
+        if returncode or not out.exists():
             raise Handoff(report['reason'])
         callback=json.loads(out.read_text()).get('siwc_callback_url','')
         return validate_callback(auth_url,callback)

@@ -14,7 +14,7 @@ from official_bind import (Handoff, callback_provider, candidate_from_saved,
                            run_signer, safe_to_restore)
 
 CODE=Path(__file__).resolve().parent
-ROOT=Path('/var/lib/sub2api-siwc-pilot-trials/corm-1833-v6')
+ROOT=Path('/var/lib/sub2api-siwc-pilot-trials/corm-1833-v7')
 FIXED=Path('/var/lib/sub2api-siwc-pilot')
 AID=1833
 EMAIL='corm-east.3f@icloud.com'
@@ -144,7 +144,7 @@ def run(wait_browser, password_login=False):
     pilot.atomic(ROOT/'settings.json',json.loads((FIXED/'settings.json').read_text()))
     work=authorize.work(rec)
     result={'account_id':AID,'email':EMAIL,'proxy_id':rec['proxy_id'],
-            'implementation':'isolated-official-bind-v6','phase':'preflight',
+            'implementation':'isolated-official-bind-v7','phase':'preflight',
             'used_existing_codex_credential':True,'ordinary_oauth_login_attempts':0,
             'password_submitted':False,'totp_submitted':False,
             'siwc_grant_acquired':False,'gateway_imported':False,
@@ -163,6 +163,17 @@ def run(wait_browser, password_login=False):
                  authorize.decrypt(config.get('otp_url_ciphertext'),env))
         finally:
             env.clear()
+        if not entry.mail_url:
+            import importlib.util
+            spec=importlib.util.spec_from_file_location('siwc_material_reader',
+                 '/opt/sub2api-ops/current/common/account_materials.py')
+            reader=importlib.util.module_from_spec(spec)
+            sys.modules[spec.name]=reader;spec.loader.exec_module(reader)
+            records,_,_=reader.read_library()
+            material=records.get(EMAIL.casefold())
+            if material and material.mail_url:
+                entry=batch_login.Entry(entry.email,entry.password,entry.mfa_secret,material.mail_url)
+                result['mailbox_source']='fixed_account_materials_read_only'
         if not entry.password or not entry.mfa_secret:
             raise Handoff('saved_password_or_totp_missing')
         result.update(password_flow_attempted=True,password_submitted=None,totp_submitted=None)

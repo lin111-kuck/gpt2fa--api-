@@ -1,6 +1,30 @@
 // Observes the unchanged password helper calls in a temporary SIWC runtime.
 // No URLs, cookies, bodies, credentials or callback queries leave this observer.
 import {loginSIWCPassword as baseLogin} from './openai_siwc_password_flow_base.mjs';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import crypto from 'node:crypto';
+
+async function emailCode() {
+  const directory = process.env.OPENAI_SIWC_OTP_IPC;
+  if (!directory) throw new Error('SIWC_MAILBOX_REQUIRED');
+  await fs.writeFile(path.join(directory, 'email-request.json'),
+    JSON.stringify({stage:'email', issued_after:Date.now()/1000}), {mode:0o600, flag:'wx'});
+  const file = path.join(directory, 'email-code.json');
+  const deadline = Date.now()+130000;
+  while (Date.now()<deadline) {
+    try {
+      const value = JSON.parse(await fs.readFile(file,'utf8'));
+      await fs.unlink(file);
+      if (!/^\d{6}$/.test(value.code)) throw new Error('SIWC_EMAIL_OTP_INVALID');
+      return value.code;
+    } catch (error) {
+      if (error?.code !== 'ENOENT') throw error;
+    }
+    await new Promise(resolve=>setTimeout(resolve,200));
+  }
+  throw new Error('SIWC_EMAIL_OTP_TIMEOUT');
+}
 
 function report(stage, result, error, value) {
   const item = {stage, result};
@@ -51,6 +75,27 @@ export async function loginSIWCPassword(client, options, helpers) {
     completeTotpMfaIfNeeded: 'totp', selectChatgptLoginWorkspaceIfNeeded: 'workspace',
     continueFlow: 'continue',
   })) selected[key] = observed(stage, helpers[key]);
+  selected.continueFlow = observed('continue', async (...args) => {
+    let page = await helpers.continueFlow(...args);
+    const u = page?.finalUrl ? new URL(page.finalUrl) : null;
+    if (u?.origin === 'https://auth.openai.com' && u.pathname === '/email-verification') {
+      page = await observed('email', async () => {
+        const code = await emailCode();
+        const deviceId = client.jar.value('oai-did',options.authBase) || crypto.randomUUID();
+        const headers = await helpers.createSentinelHeaders(client,
+          {authBase:options.authBase,deviceId,flow:'email_otp_validate'});
+        let {data} = await helpers.authJsonStep(client,options.authBase,'POST',
+          '/api/accounts/email-otp/validate',{code},{referer:page.finalUrl,headers});
+        data = await helpers.completeTotpMfaIfNeeded(client,
+          {authBase:options.authBase,rl:options.rl,deviceId,payload:data,
+           totpSecret:options.totpSecret,referer:page.finalUrl});
+        data = await helpers.selectChatgptLoginWorkspaceIfNeeded(client,
+          {authBase:options.authBase,payload:data});
+        return helpers.continueFlow(client,data);
+      })();
+    }
+    return page;
+  });
   try {
     return await observed('siwc_login', baseLogin)(client, options, selected);
   } finally {
