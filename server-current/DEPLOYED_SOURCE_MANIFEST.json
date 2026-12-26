@@ -8,7 +8,12 @@
       "deployed_directory": "/opt/sub2api-profile-login/releases/20261121-rules-v1/profile"
     },
     "ops": {
-      "deployed_directory": "/opt/sub2api-ops/releases/20261224-205713-2577f24"
+      "deployed_directory": "/opt/sub2api-ops/releases/20261226-workspace-policy-070024",
+      "baseline_directory": "/opt/sub2api-ops/releases/20261226-145609-9031ce1",
+      "validation": {
+        "ops_tests": 11,
+        "profile_protocol_tests": 50
+      }
     },
     "profile_worker": {
       "deployed_directory": "/tmp/sub2api-plugin-source-export/worker-source"
@@ -87,15 +92,15 @@
     "profile_login/login_vendor/sentinel_quickjs.py": "6a86bc89ec616aee04368f96849caed0ee994500b4934fd9855bb65f26a92e1a",
     "profile_login/login_vendor/tls_fingerprint.py": "87ad47a236f511bab1a1d0b255d753e2e2137607b15c0e7786d3d646ccaf2705",
     "ops/.gitignore": "6c9f52c200dddab1b7a38eec655a0897630cabd08fa63f9af3b9539422038c7b",
-    "ops/README.md": "8613097f1dfb72257165272359319fad30010293c29c706a2ed54f2b018d2e79",
+    "ops/README.md": "4b0f2f35abe613317e544feec62801ffa452031c60d7efe7bc7d2c1eb4ad543f",
     "ops/config/secrets.example.env": "7776520171024a2fd838e3b66d7b8d36de4e429c5c99f1ca55ee37e46393b351",
     "ops/services/balance_watch/balance_watch.py": "9c679917521f6fcabc7294012a805d113fc8717ce7cfb90fd20d5ec3c3cae556",
     "ops/services/balance_watch/config.example.json": "b4eaaee25470ca418641516df47cdea437b27f5d7cbadd38ae130977977a2d08",
-    "ops/services/daily_relogin/DAILY_REPORT_RULES.md": "9b5e6bb2b9bf7ca2fa292230f9f7ca96d6b948f6cf8766dbe5deee6a28799ddd",
+    "ops/services/daily_relogin/DAILY_REPORT_RULES.md": "29a3d3b46f98be8544008a1eef1f3116bbf413587172241a54154c4f81890036",
     "ops/services/daily_relogin/config.example.json": "ddda3d80b80984a8bc8f0760e3a54fbe0c105252fad54eb3cd4adaa89412e976",
-    "ops/services/daily_relogin/daily_relogin.py": "8b89ae5e138dffcff1e6592b01cd604d042fe1ccc32d78829c91ba21d2cfde03",
+    "ops/services/daily_relogin/daily_relogin.py": "0d4ec5c9f3110b8dceaa0b462cdd9e18e99d2bd38f22f80ab966376427e6edc8",
     "ops/services/daily_relogin/proxy_failover.py": "a4791981bb72e62fb26a22692171d82f2573e77db6ec7ced9ddefa7a6c0b9ed3",
-    "ops/services/daily_relogin/relogin_engine.py": "236aceca549ef0acb000d2c9ee8d7611cc7c70e7b32ac4c1e8d01b3a2bc553aa",
+    "ops/services/daily_relogin/relogin_engine.py": "64f00c87ca335cb8391c70613aac52fcf65dc5d822a1eda53ad09894801a839a",
     "ops/services/daily_relogin/opencode-runner/opencode.example.json": "1f82a295ded34759489b7079ad8f0bb8aaa40d99aa37924f7fb4e1e395b32d29",
     "ops/services/daily_relogin/helper/helper_run.py": "5445392f86a28a11de02d773b5e312161d8d69fd283e1cdb01b9d9be068407f5",
     "ops/services/health_check/SKILL.md": "d6bb1b107f32c4b5a5f2240231c74f4e4dc07b0164c21ec95236a4af525aa80d",
@@ -117,20 +122,20 @@
     "ops/services/bandwidth_watch/config.example.json": "225be60051c10731704d22c299a2a185cc194fef885598a61645fa509da97788",
     "ops/services/error_watch/AI_ANALYSIS_RULES.md": "67a86e99a79504ec85251776f413cc68afc9e2653df576c884503a8560ea54c0",
     "ops/services/error_watch/config.example.json": "339c8651c98949d38fcff7c663f6eb8d53b74cd65b6284b499de654324e3b866",
-    "ops/services/error_watch/error_watch.py": "e4cf398407926b8e31f4ed0671950134791548b86f4a9a82430d08e7bb71dcbf",
+    "ops/services/error_watch/error_watch.py": "0ae57d7f3e04d00cd3a8e2c4db54e0a57af0b93ed8e207f9cd53fc4fcb3140f3",
     "ops/services/error_watch/opencode-runner/opencode.example.json": "10d764e8a22cca681e865a1a23622ee146af95b94e53fc92f177b9d47cbfd7d1",
-    "ops/scripts/deploy_156.py": "0f4177be898d76c2d278379ebaaec702c0661a0d488fe060078311abc3c28ba5",
-    "ops/scripts/deploy_199.py": "f1844ad6bea231d503444ef522a49929dcadee4e47b2d6b32e71dcdabca752ea",
+    "ops/scripts/deploy_156.py": "7afe79677c9a6e2b2a2cd4ffcf8d5b4ab49a7ee4f692745914e08eaa6a7a2535",
+    "ops/scripts/deploy_199.py": "e01aef49dd4e50e4d627017fa11f5bbf9acbd8b51b32efcfd4eaf4302d323ef9",
     "ops/scripts/ops_restore.py": "b4a35265ee7208c7be925652189b07c6a168d391aa831c1cb1874e7f7b68c423",
-    "ops/scripts/rollback_156.py": "c07da55c0789f0653b95eb805bab139486aa317cc9ba41ecdee199dfa1a473fe",
+    "ops/scripts/rollback_156.py": "9dc22f0222325f42b4ff379e977b946f939da2ec72caba4f9c1ee7e56d954884",
     "ops/systemd/sub2api-ai-check.service": "2370a378565a803f5ccf675f133e91f50150052ebf33f17897c17f8746bf308e",
     "ops/systemd/sub2api-ai-check.timer": "fb7ad8308589668eb575583e080d8d6782615afa014f50bb56feaea7d7f31a3c",
     "ops/systemd/sub2api-balance-watch.service": "efd35e1fbb4c0eec6476a06cd31147e11fdef719079a922c705fcf34cad8613f",
     "ops/systemd/sub2api-balance-watch.timer": "bc811094bdc13c02c99f7a830130efa767584704eb00bf0cd0104264035bd32e",
     "ops/systemd/sub2api-bandwidth-watch.service": "7b4365f0b7cbaaca4ba16589a7f32b6c1025bb7513a053e924ab8cea821efd47",
     "ops/systemd/sub2api-bandwidth-watch.timer": "69498f3cbd80d97b0087dc0fc68ee5b04a5f342171eb3982d1b7d66d948cbb1b",
-    "ops/systemd/sub2api-daily-relogin.service": "d441d3dbc7a4cd1a2ffc6fa846a309ed5141280ae119162791411b8b33df02e8",
-    "ops/systemd/sub2api-daily-relogin.timer": "23626d421fa69eecd31faf04e7e64be6324b4353bb9722c301a9d3a77551a7bc",
+    "ops/systemd/sub2api-daily-relogin.service": "a11fb4da5a002aec2d3456724cf05354fd87f894373f45156e757843aeb92b9f",
+    "ops/systemd/sub2api-daily-relogin.timer": "973d81e3f4cb38139e0ccb26c24436c83bc30ae4ff6a398a35ba9185ff10c42e",
     "ops/systemd/sub2api-error-watch.service": "fed189d818f8ca87a0b7a15261c8aa4b198d0c2dd440382064bce6c30888b06a",
     "ops/systemd/sub2api-error-watch.timer": "3b594d7a6f5af56f608956494333198e10df759624f85ee12dcd2c7ac66a53e8",
     "ops/systemd/sub2api-proxy-watchdog.service": "352620b6a2357d5d06d234bcf31637fde0fb1b4cf435f473799e57b9bc881bba",
@@ -143,7 +148,7 @@
     "ops/common/proxy_capacity.py": "15988001261821db1b029cdba535025b21ecb505de0d766106f202f3ebe88be6",
     "ops/common/qq_notify.py": "3945eaa745ca62556a352c10de530531280395985898a3037659fa122cdff7f1",
     "ops/common/quarantine.py": "2c44a5091b744119430af12b811e5bc76ba54cb8444cd8510c540cdb3ec06a06",
-    "ops/tests/test_sub2api_ops.py": "50050f596b051ada93ae183658b14043a84e986b0ab4a1667a2c130bf54fdb48",
+    "ops/tests/test_sub2api_ops.py": "a2fc81cc370a9e9ab905e9be74ef0ca9c7f343ba890e4025ac4a9e290563d891",
     "profile_worker/check_pnpm_audit_exceptions.py": "43878828651706dd6725e5d4717bb0093e83134a8a96c805ff111f9a0282ae83",
     "profile_worker/credential_operation_seam.py": "588f4814407e4ec27b748da2fff41843717515d92c76101a970e0bf638dd1bfc",
     "profile_worker/openai_codex_diagnostics.mjs": "b753ccefba247c278dee0752124488579268204e66195f9573b1a8ee0159dd83",
@@ -173,7 +178,10 @@
     "profile_worker/test_openai_totp_rotation.py": "475b8abc481f99ba4e350df20d0cc57494f79a5f8fe4c5005c1e8e1e67d1773e",
     "profile_worker/fixtures/codex-http-transport.mjs": "ae790a23c24f0083a1093bf6ad8a1573640114325d7d592ab5b08942f8245647",
     "profile_worker/fixtures/siwc-http-transport.mjs": "25b19f3ce5f301f7d825b4c17df2bbe62c164cbe95bb726804fd56618d0ab202",
-    "profile_worker/fixtures/totp-http-transport.mjs": "19d6d440a965ddf508999d9df09f96348d85dc0f90d67f20992c140ec9e0673d"
+    "profile_worker/fixtures/totp-http-transport.mjs": "19d6d440a965ddf508999d9df09f96348d85dc0f90d67f20992c140ec9e0673d",
+    "ops/common/vip_relogin_queue.py": "4559ef9c13b3eeb112aafe3ec07d027e319940b2ecec3e2ec4614769b4c9dea5",
+    "ops/systemd/sub2api-vip-relogin.service": "128a8b05d586bd1286e0e290b36e376520ee979fdf695299dd44eae05d52c436",
+    "ops/services/error_watch/vip_account_watch.py": "c0025a0e2adb185cbb213d674e11ffd9865dc00fafd275d8316e6f038e10fd8d"
   },
   "excluded_oversize_files": [],
   "runtime_secrets_included": false

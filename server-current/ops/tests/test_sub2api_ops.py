@@ -2613,21 +2613,21 @@ class Sub2ApiOpsTests(unittest.TestCase):
         self.assertFalse(dg["ok"])
         self.assertEqual(dg["code"], "plan_downgrade_blocked")
 
-        # Workspace pinning: Business/Team/Enterprise/org accounts MUST pin chatgpt_account_id
-        # even when allow_upstream_id_change=True so OpenAI selects the Work workspace instead of Personal (free)
+        # The ID-change policy applies equally to work and personal accounts.
+        # Historical IDs must not become allowed_workspace_id in automatic login.
         self.assertEqual(
             re_eng.resolve_expected_workspace(
                 {"plan_type": "self_serve_business_prolite", "chatgpt_account_id": "ws-biz-1"},
                 allow_upstream_id_change=True,
             ),
-            "ws-biz-1",
+            "",
         )
         self.assertEqual(
             re_eng.resolve_expected_workspace(
                 {"plan_type": "team", "chatgpt_account_id": "ws-team-1"},
                 allow_upstream_id_change=True,
             ),
-            "ws-team-1",
+            "",
         )
         # Ordinary Plus/Pro personal accounts (even with Personal organization_id) keep unpinned
         # when allow_upstream_id_change=True, and pin only when allow_upstream_id_change=False
@@ -2652,6 +2652,21 @@ class Sub2ApiOpsTests(unittest.TestCase):
             ),
             "acct-plus-1",
         )
+
+        for plan in ("team", "business", "enterprise", "edu", "self_serve_business_prolite", "plus", "pro", "free"):
+            with self.subTest(plan=plan):
+                previous = {"plan_type": plan, "chatgpt_account_id": "historical-workspace", "organization_id": "historical-org"}
+                self.assertEqual(re_eng.resolve_expected_workspace(previous, allow_upstream_id_change=True), "")
+                self.assertEqual(re_eng.resolve_expected_workspace(previous, allow_upstream_id_change=False), "historical-workspace")
+        self.assertEqual(re_eng.resolve_expected_workspace({"account_id": "fallback-id"}, allow_upstream_id_change=False), "fallback-id")
+        self.assertEqual(re_eng.resolve_expected_workspace(None, allow_upstream_id_change=False), "")
+        changed_work_identity = re_eng.evaluate_identity_update(
+            {"plan_type": "self_serve_business_prolite", "chatgpt_account_id": "historical-workspace", "chatgpt_user_id": "historical-user"},
+            {"plan_type": "self_serve_business_prolite", "chatgpt_account_id": "current-workspace", "chatgpt_user_id": "current-user"},
+            allow_id_change=True,
+        )
+        self.assertTrue(changed_work_identity["ok"])
+        self.assertTrue(changed_work_identity["identity_changed"])
 
         # 2. Preflight credential partitioning avoids wasting worker time on missing creds
         #    while respecting DB otp_url and relogin.json mailbox fallback

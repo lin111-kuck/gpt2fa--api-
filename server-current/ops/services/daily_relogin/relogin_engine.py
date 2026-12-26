@@ -123,23 +123,16 @@ def resolve_expected_workspace(
     *,
     allow_upstream_id_change: bool = True,
 ) -> str:
-    """Return the workspace ID to pin via allowed_workspace_id during OAuth login.
+    """Pin a historical workspace only when upstream identity changes are disabled.
 
-    For Business/Team/Enterprise/Org plans, always pin the saved chatgpt_account_id
-    so OpenAI's codex_cli_simplified_flow authorizes the Work workspace instead of
-    silently selecting the Personal (free) workspace on direct callback.
-    Ordinary personal plans (plus/pro/free) also carry a Personal organization_id,
-    so they are only pinned when allow_upstream_id_change is False.
+    Work-account preference belongs to the current OAuth session's workspace
+    selection. A saved Business/Team ID is historical data, not a fresh explicit
+    workspace choice. The protocol still checks its selected workspace against
+    the returned token, and evaluate_identity_update still blocks paid->free.
     """
-    if not isinstance(old_creds, dict):
+    if allow_upstream_id_change or not isinstance(old_creds, dict):
         return ""
-    ws_id = str(old_creds.get("chatgpt_account_id") or old_creds.get("account_id") or "").strip()
-    if not ws_id:
-        return ""
-    old_plan = str(old_creds.get("plan_type") or old_creds.get("chatgpt_plan_type") or "").strip().lower()
-    if is_workspace_plan(old_plan) or not allow_upstream_id_change:
-        return ws_id
-    return ""
+    return str(old_creds.get("chatgpt_account_id") or old_creds.get("account_id") or "").strip()
 
 
 def evaluate_identity_update(
