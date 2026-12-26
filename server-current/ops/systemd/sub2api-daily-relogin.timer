@@ -1,11 +1,11 @@
 [Unit]
-Description=Run Sub2API OpenAI OAuth relogin & analysis every 2 hours (Asia/Shanghai)
+Description=Run Sub2API OpenAI OAuth relogin & analysis 2 hours after each full run completes (rolling cooldown)
 
 [Timer]
-OnCalendar=*-*-* 00/2:00:00 Asia/Shanghai
+OnBootSec=10min
+OnUnitInactiveSec=2h
 AccuracySec=1s
 RandomizedDelaySec=0
-Persistent=false
 Unit=sub2api-daily-relogin.service
 
 [Install]

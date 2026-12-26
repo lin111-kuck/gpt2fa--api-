@@ -32,6 +32,13 @@ from common.quarantine import (
     sql_group_id_not_excluded,
     sql_group_not_quarantined,
 )
+from common.vip_relogin_queue import (
+    DEFAULT_VIP_QUEUE_PATH,
+    enqueue_vip_relogin,
+    list_vip_relogin_items,
+    remove_vip_relogin_ids,
+)
+from services.error_watch import vip_account_watch as vip_watch
 
 WORKDIR = Path(__file__).resolve().parent
 CONFIG_PATH = next(
@@ -49,6 +56,8 @@ WATCH_LOG = LOGDIR / "watch.log"
 OPENCODE_LOG = LOGDIR / "opencode.log"
 PROXY_WATCHDOG_STATE_PATH = Path("/var/log/sub2api-proxy-watchdog/state.json")
 LOCK_PATH = Path("/run/sub2api-error-watch.lock")
+DAILY_RELOGIN_LOCK_PATH = Path("/run/sub2api-daily-relogin.lock")
+VIP_RELOGIN_SERVICE = "sub2api-vip-relogin.service"
 ALLOWED_GROUP_ID = 1108970818
 CST = dt.timezone(dt.timedelta(hours=8))
 
@@ -1111,6 +1120,235 @@ def run_low_group_usable_check(
     }
 
 
+def is_daily_relogin_lock_held(lock_path: Path = DAILY_RELOGIN_LOCK_PATH) -> bool:
+    """Return True if daily_relogin (full batch or VIP fast-lane) currently holds its lock."""
+    if fcntl is None or not lock_path.exists():
+        return False
+    try:
+        fd = os.open(str(lock_path), os.O_RDONLY)
+    except OSError:
+        return False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return True
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        return False
+    finally:
+        os.close(fd)
+
+
+def trigger_vip_relogin_service(service_name: str = VIP_RELOGIN_SERVICE) -> tuple[bool, str]:
+    """Start the detached oneshot VIP relogin systemd unit without blocking error_watch."""
+    try:
+        st = subprocess.run(
+            ["systemctl", "is-active", service_name],
+            text=True,
+            capture_output=True,
+            timeout=5,
+        )
+        if st.stdout.strip() in ("active", "activating"):
+            return True, "already_active"
+        proc = subprocess.run(
+            ["systemctl", "start", "--no-block", service_name],
+            text=True,
+            capture_output=True,
+            timeout=10,
+        )
+        if proc.returncode == 0:
+            return True, "started"
+        return False, (proc.stderr or proc.stdout or f"rc={proc.returncode}").strip()[:120]
+    except Exception as exc:
+        return False, f"{type(exc).__name__}:{str(exc)[:100]}"
+
+
+def _build_vip_auto_relogin_note(
+    alerts: list[dict[str, Any]],
+    due_items: list[dict[str, Any]],
+    skipped_items: list[dict[str, Any]],
+    dispatch_mode: str,
+) -> str:
+    alerted_biz_ids = {
+        int(ev["account_id"])
+        for ev in alerts
+        if ev.get("scope") == "account"
+        and ev.get("category") == "Business"
+        and any(f.get("fault_kind") == "error" for f in (ev.get("faults") or []))
+    }
+    if not alerted_biz_ids:
+        return ""
+    parts: list[str] = []
+    due_in_alert = [int(d["account_id"]) for d in due_items if int(d["account_id"]) in alerted_biz_ids]
+    if due_in_alert:
+        ids_str = "、".join(f"#{i}" for i in due_in_alert)
+        if dispatch_mode == "preempt_queued":
+            parts.append(f"已将 {ids_str} 加入优先插队队列（当前全量补登运行中，将在下一槽位优先补登）")
+        elif dispatch_mode == "started":
+            parts.append(f"已立即触发 Business 401 自动补登（{ids_str}），完成后群内播报结果")
+        else:
+            parts.append(f"已登记 Business 401 自动补登（{ids_str}）")
+    missing_in_alert = [
+        int(s["account_id"])
+        for s in skipped_items
+        if s.get("reason") == "credentials_missing" and int(s["account_id"]) in alerted_biz_ids
+    ]
+    if missing_in_alert:
+        parts.append("、".join(f"#{i}" for i in missing_in_alert) + " 未配置本地重登凭据，需人工补登")
+    cap_in_alert = [
+        int(s["account_id"])
+        for s in skipped_items
+        if s.get("reason") == "daily_cap_reached" and int(s["account_id"]) in alerted_biz_ids
+    ]
+    if cap_in_alert:
+        parts.append("、".join(f"#{i}" for i in cap_in_alert) + " 已达 24h 自动补登上限，暂停自动重试以防风控")
+    return "；".join(parts)
+
+
+def run_vip_account_watch(
+    cfg: dict[str, Any],
+    state: dict[str, Any],
+    ref_utc: dt.datetime,
+    now_ts: int,
+    env_map: dict[str, str],
+    dry_run: bool,
+) -> dict[str, Any]:
+    if not bool(cfg.get("vip_watch_enabled", True)):
+        return {"enabled": False, "action": "disabled"}
+
+    accounts = vip_watch.collect_vip_accounts(cfg, ref_utc, pg_query_json)
+    is_live = abs((dt.datetime.now(dt.timezone.utc) - ref_utc).total_seconds()) < 180
+    siwc_status = vip_watch.collect_siwc_gateway_status(cfg) if is_live else None
+    summary = vip_watch.summarize_vip_health(accounts, siwc_status, cfg, now_ts)
+    prev_vip_state = state.get("vip_account_watch")
+    alerts, recoveries, new_vip_state, state_changed, baseline_seeded_now = vip_watch.evaluate_vip_watch(
+        cfg, accounts, siwc_status, prev_vip_state, now_ts
+    )
+    ts_short = ref_utc.astimezone(CST).strftime("%Y-%m-%d %H:%M:%S")
+    target_gid = int(cfg.get("qq_target_group_id", ALLOWED_GROUP_ID))
+
+    # Plan Business 401 instant auto-relogin (never touches non-Business, non-401, banned, or missing-cred accounts)
+    mailbox_emails = vip_watch.load_relogin_mailbox_emails()
+    relogin_qstate = load_json(vip_watch.DEFAULT_RELOGIN_QUEUE_STATE_PATH, {})
+    pending_items = list_vip_relogin_items(queue_path=DEFAULT_VIP_QUEUE_PATH) if is_live else []
+    # Prune queued IDs whose account is no longer in error status
+    err_ids_now = {int(a["id"]) for a in accounts if str(a.get("status") or "").lower() == "error"}
+    stale_q_ids = [int(it["account_id"]) for it in pending_items if int(it["account_id"]) not in err_ids_now]
+    if stale_q_ids and is_live and not dry_run:
+        remove_vip_relogin_ids(stale_q_ids, queue_path=DEFAULT_VIP_QUEUE_PATH)
+        pending_items = [it for it in pending_items if int(it["account_id"]) in err_ids_now]
+    pending_ids = {int(it["account_id"]) for it in pending_items}
+
+    due_relogin, new_auto_state, skipped_relogin = vip_watch.plan_vip_auto_relogin(
+        cfg,
+        accounts,
+        prev_vip_state,
+        now_ts=now_ts,
+        mailbox_emails=mailbox_emails,
+        relogin_queue_state=relogin_qstate,
+        pending_queue_ids=pending_ids,
+    )
+    if new_auto_state != ((prev_vip_state or {}).get("auto_relogin") or {}):
+        state_changed = True
+    new_vip_state["auto_relogin"] = new_auto_state
+
+    if dry_run:
+        note_preview = _build_vip_auto_relogin_note(alerts, due_relogin, skipped_relogin, "started")
+        return {
+            "enabled": True,
+            "action": "dry_run",
+            "baseline_seeded_now": baseline_seeded_now,
+            "summary": summary,
+            "alert_count": len(alerts),
+            "recovery_count": len(recoveries),
+            "auto_relogin_due_ids": [d["account_id"] for d in due_relogin],
+            "auto_relogin_skipped": skipped_relogin,
+            "pending_queue_ids": sorted(pending_ids),
+            "alert_preview": vip_watch.format_vip_alert_message(alerts, summary, ts_short, auto_relogin_note=note_preview) if alerts else "",
+            "recovery_preview": vip_watch.format_vip_recovery_message(recoveries, summary, ts_short) if recoveries else "",
+        }
+
+    actions: list[str] = []
+    dispatch_mode = ""
+    if is_live and bool(cfg.get("vip_watch_auto_relogin_enabled", True)):
+        if due_relogin:
+            enqueue_vip_relogin(due_relogin, queue_path=DEFAULT_VIP_QUEUE_PATH, now_ts=float(now_ts))
+            pending_ids.update(int(d["account_id"]) for d in due_relogin)
+        if pending_ids:
+            if is_daily_relogin_lock_held():
+                dispatch_mode = "preempt_queued"
+                if due_relogin:
+                    append_log(
+                        f"[{ts_short} CST] VIP_AUTO_RELOGIN_PREEMPT_QUEUED ids={[d['account_id'] for d in due_relogin]}"
+                    )
+                    actions.append("auto_relogin_preempt_queued")
+            else:
+                ok_trig, trig_detail = trigger_vip_relogin_service()
+                dispatch_mode = "started" if ok_trig else "trigger_failed"
+                append_log(
+                    f"[{ts_short} CST] VIP_AUTO_RELOGIN_DISPATCH ids={sorted(pending_ids)} ok={ok_trig} ({trig_detail})"
+                )
+                actions.append("auto_relogin_started" if ok_trig else "auto_relogin_trigger_failed")
+
+    send_failed = False
+    if alerts:
+        auto_note = _build_vip_auto_relogin_note(alerts, due_relogin, skipped_relogin, dispatch_mode)
+        msg = vip_watch.format_vip_alert_message(alerts, summary, ts_short, auto_relogin_note=auto_note)
+        ok, qq_res = send_qq(msg, env_map, target_gid)
+        append_log(
+            f"[{ts_short} CST] VIP_ALERT count={len(alerts)} "
+            f"biz={summary['business_healthy']}/{summary['business_total']} "
+            f"fj={summary['fenjue_healthy']}/{summary['fenjue_total']} "
+            f"siwc={summary['siwc_pool_healthy']}/{summary['siwc_pool_total']} qq_ok={ok} ({qq_res})"
+        )
+        if ok:
+            actions.append("alerted")
+        else:
+            send_failed = True
+    if recoveries:
+        msg = vip_watch.format_vip_recovery_message(recoveries, summary, ts_short)
+        ok, qq_res = send_qq(msg, env_map, target_gid)
+        append_log(f"[{ts_short} CST] VIP_RECOVERED count={len(recoveries)} qq_ok={ok} ({qq_res})")
+        if ok:
+            actions.append("recovered")
+        else:
+            send_failed = True
+
+    if send_failed:
+        # Still persist auto_relogin trigger timestamps if we already enqueued/dispatched
+        if due_relogin:
+            persisted_vip = dict(prev_vip_state) if isinstance(prev_vip_state, dict) else {}
+            persisted_vip["auto_relogin"] = new_auto_state
+            state["vip_account_watch"] = persisted_vip
+            save_json_atomic(STATE_PATH, state, 0o600)
+        return {"enabled": True, "action": "qq_send_failed", "alert_count": len(alerts), "recovery_count": len(recoveries)}
+
+    if baseline_seeded_now or state_changed:
+        state["vip_account_watch"] = new_vip_state
+        save_json_atomic(STATE_PATH, state, 0o600)
+        if baseline_seeded_now:
+            append_log(
+                f"[{ts_short} CST] VIP_BASELINE_SEEDED "
+                f"biz={summary['business_healthy']}/{summary['business_total']} "
+                f"fj={summary['fenjue_healthy']}/{summary['fenjue_total']} "
+                f"siwc={summary['siwc_pool_healthy']}/{summary['siwc_pool_total']}"
+            )
+            actions.append("baseline_seeded")
+
+    return {
+        "enabled": True,
+        "action": "+".join(actions) if actions else "ok",
+        "summary": summary,
+        "alert_count": len(alerts),
+        "recovery_count": len(recoveries),
+        "auto_relogin_due_ids": [d["account_id"] for d in due_relogin],
+        "dispatch_mode": dispatch_mode,
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Sub2API Error Burst Monitor")
     parser.add_argument("--dry-run", action="store_true", help="Analyze without mutating state or sending QQ")
@@ -1147,6 +1385,8 @@ def main() -> int:
             print("Window:", json.dumps(ctx["window_5m"], ensure_ascii=False))
             lg_res = run_low_group_usable_check(cfg, state, ref_utc, now_ts, env_map, dry_run=True)
             print("LowGroupUsable:", json.dumps(lg_res, ensure_ascii=False))
+            vip_res = run_vip_account_watch(cfg, state, ref_utc, now_ts, env_map, dry_run=True)
+            print("VipAccountWatch:", json.dumps(vip_res, ensure_ascii=False))
             if should_alert or args.force_ai:
                 txt, model_used = run_ai_analysis(cfg, ctx, env_map)
                 print(f"\n--- AI OUTPUT ({model_used}) ---\n{txt}")
@@ -1196,6 +1436,10 @@ def main() -> int:
             run_low_group_usable_check(cfg, state, ref_utc, now_ts, env_map, dry_run=False)
         except Exception as exc:
             append_log(f"[{ctx['checked_at_cst']}] LOW_GROUP_USABLE_ERR {type(exc).__name__}:{str(exc)[:120]}")
+        try:
+            run_vip_account_watch(cfg, state, ref_utc, now_ts, env_map, dry_run=False)
+        except Exception as exc:
+            append_log(f"[{ctx['checked_at_cst']}] VIP_WATCH_ERR {type(exc).__name__}:{str(exc)[:120]}")
         return 0
     finally:
         if fcntl is not None:

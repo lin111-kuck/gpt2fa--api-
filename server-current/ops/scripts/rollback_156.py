@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Instant atomic symlink rollback of /opt/sub2api-ops/current on 156 host."""
+"""Instant atomic symlink rollback of /opt/sub2api-ops/current on the Sub2API host (currently 154.40.41.190)."""
 from __future__ import annotations
 
 import argparse

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deploy sub2api-ops from local Git repo onto 156.238.230.146 with atomic release symlink."""
+"""Deploy sub2api-ops from local Git repo onto the Sub2API host (currently 154.40.41.190) with atomic release symlink."""
 from __future__ import annotations
 
 import argparse

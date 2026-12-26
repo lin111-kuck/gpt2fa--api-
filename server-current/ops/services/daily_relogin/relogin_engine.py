@@ -38,7 +38,18 @@ from common.proxy_capacity import (
 import probe as watchdog_probe
 
 TZ_SHANGHAI = dt.timezone(dt.timedelta(hours=8))
-PAID_PLANS = frozenset({"plus", "pro", "team", "business", "enterprise", "edu"})
+PAID_PLANS = frozenset({
+    "plus",
+    "pro",
+    "team",
+    "business",
+    "enterprise",
+    "edu",
+    "self_serve_business_prolite",
+    "self_serve_business",
+})
+_PAID_PLAN_TOKENS = frozenset({"plus", "pro", "prolite", "team", "business", "enterprise", "edu"})
+_WORKSPACE_PLAN_TOKENS = frozenset({"business", "team", "enterprise", "edu", "org", "organization", "prolite"})
 DEFAULT_BASE_HELPER_PATH = Path("/var/lib/sub2api-profile-login/relogin-20261219-2352/run.py")
 DEFAULT_MAILBOX_COMPAT_PATH = Path("/var/lib/sub2api-profile-login/relogin-five-lists-20261223/mailbox_compat.py")
 DEFAULT_RELOGIN_CFG = Path("/etc/sub2api-login/relogin.json")
@@ -83,6 +94,54 @@ def format_created_at_cst(raw: Any) -> str:
         return text
 
 
+def is_paid_plan(plan_type: Any) -> bool:
+    """Return True for recognized paid ChatGPT/OpenAI subscription slugs (including Business variants)."""
+    norm = str(plan_type or "").strip().lower()
+    if not norm or norm == "free":
+        return False
+    tokens = {tok for tok in re.split(r"[^a-z0-9]+", norm) if tok}
+    if "free" in tokens:
+        return False
+    if norm in PAID_PLANS:
+        return True
+    return bool(tokens & _PAID_PLAN_TOKENS)
+
+
+def is_workspace_plan(plan_type: Any) -> bool:
+    """Return True for team/business/enterprise/org plans that must select a work workspace."""
+    norm = str(plan_type or "").strip().lower()
+    if not norm or norm == "free":
+        return False
+    tokens = {tok for tok in re.split(r"[^a-z0-9]+", norm) if tok}
+    if "free" in tokens:
+        return False
+    return bool(tokens & _WORKSPACE_PLAN_TOKENS)
+
+
+def resolve_expected_workspace(
+    old_creds: dict[str, Any] | None,
+    *,
+    allow_upstream_id_change: bool = True,
+) -> str:
+    """Return the workspace ID to pin via allowed_workspace_id during OAuth login.
+
+    For Business/Team/Enterprise/Org plans, always pin the saved chatgpt_account_id
+    so OpenAI's codex_cli_simplified_flow authorizes the Work workspace instead of
+    silently selecting the Personal (free) workspace on direct callback.
+    Ordinary personal plans (plus/pro/free) also carry a Personal organization_id,
+    so they are only pinned when allow_upstream_id_change is False.
+    """
+    if not isinstance(old_creds, dict):
+        return ""
+    ws_id = str(old_creds.get("chatgpt_account_id") or old_creds.get("account_id") or "").strip()
+    if not ws_id:
+        return ""
+    old_plan = str(old_creds.get("plan_type") or old_creds.get("chatgpt_plan_type") or "").strip().lower()
+    if is_workspace_plan(old_plan) or not allow_upstream_id_change:
+        return ws_id
+    return ""
+
+
 def evaluate_identity_update(
     old_creds: dict[str, Any],
     candidate: dict[str, Any],
@@ -112,7 +171,7 @@ def evaluate_identity_update(
             "old_plan_type": old_plan,
             "new_plan_type": new_plan,
         }
-    if old_plan in PAID_PLANS and new_plan == "free":
+    if is_paid_plan(old_plan) and new_plan == "free":
         return {
             "ok": False,
             "code": "plan_downgrade_blocked",
@@ -324,6 +383,8 @@ def run_relogin_batch(
     allow_upstream_id_change: bool = True,
     capacity_tiers: tuple[dict[str, Any], ...] | None = None,
     deadline: float | None = None,
+    vip_pop_fn: Callable[[set[int]], list[dict[str, Any]]] | None = None,
+    on_vip_result_fn: Callable[[dict[str, Any]], None] | None = None,
     base_helper_path: Path = DEFAULT_BASE_HELPER_PATH,
     mailbox_compat_path: Path = DEFAULT_MAILBOX_COMPAT_PATH,
     relogin_cfg_path: Path = DEFAULT_RELOGIN_CFG,
@@ -359,11 +420,76 @@ def run_relogin_batch(
 
     io_lock = threading.RLock()
     route_guard = threading.RLock()
+    worker_local = threading.local()
+    snapshot_ttl_sec = 45.0
+    admin_ttl_sec = 900.0
+    inventory_cache: dict[str, Any] = {"ts": 0.0, "accounts": [], "proxies": []}
     active_exits: dict[str, int] = {}
     draining = threading.Event()
     retry_excluded: dict[int, list[dict[str, Any]]] = {}
     probe_cache: dict[int, dict[str, Any]] = {}
     special_error_records: list[dict[str, Any]] = []
+
+    def get_admin(*, refresh: bool = False) -> Any:
+        now_m = time.monotonic()
+        client = getattr(worker_local, "admin_client", None)
+        created_at = float(getattr(worker_local, "admin_created_at", 0.0) or 0.0)
+        if refresh or client is None or (now_m - created_at) >= admin_ttl_sec:
+            client = ns["admin"]()
+            worker_local.admin_client = client
+            worker_local.admin_created_at = now_m
+        return client
+
+    def list_accounts_safe(c: Any) -> list[dict[str, Any]]:
+        last_exc: Exception | None = None
+        for attempt in range(3):
+            try:
+                return list(b.list_accounts(c))
+            except Exception as exc:
+                last_exc = exc
+                if attempt < 2 and "pagination" in str(exc).lower():
+                    time.sleep(0.5 * (attempt + 1))
+                    continue
+                raise
+        assert last_exc is not None
+        raise last_exc
+
+    def invalidate_read_caches() -> None:
+        with route_guard:
+            inventory_cache["ts"] = 0.0
+
+    def get_account_op_status(aid: int) -> dict[str, Any]:
+        """Read-only per-account lookup replacing slow full-list GET /token-guard-v2/accounts."""
+        res = ns["query"](
+            f"""
+            SELECT json_build_object(
+              'auto_relogin_exhausted', coalesce(
+                (SELECT tg.auto_relogin_exhausted FROM account_token_guard_v2_accounts tg WHERE tg.account_id = {int(aid)} LIMIT 1),
+                false
+              ),
+              'active_task_status', coalesce(
+                (SELECT t.status FROM openai_oauth_reauth_tasks t
+                 WHERE t.account_id = {int(aid)}
+                   AND t.status IN ('queued', 'running', 'pending', 'callback_processing')
+                 ORDER BY t.id DESC LIMIT 1),
+                ''
+              )
+            )
+            """
+        )
+        return res if isinstance(res, dict) else {"auto_relogin_exhausted": False, "active_task_status": ""}
+
+    def get_inventory(c: Any, *, force: bool = False) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        with route_guard:
+            now_m = time.monotonic()
+            if not force and inventory_cache["ts"] > 0.0 and (now_m - float(inventory_cache["ts"])) < snapshot_ttl_sec:
+                return list(inventory_cache["accounts"]), list(inventory_cache["proxies"])
+            aa = list_accounts_safe(c)
+            ps = list(c.list_proxies(100))
+            inventory_cache["accounts"] = aa
+            inventory_cache["proxies"] = ps
+            inventory_cache["ts"] = time.monotonic()
+            return list(aa), list(ps)
     state: dict[str, Any] = {
         "total": len(targets),
         "started": _stamp(),
@@ -465,8 +591,7 @@ def run_relogin_batch(
             emit("batch_halted", account_id=(current or {}).get("account_id"), code=code)
 
     def allocation(c: Any) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, int], dict[int, int]]:
-        aa = b.list_accounts(c)
-        ps = c.list_proxies(100)
+        aa, ps = get_inventory(c)
         cfg = json.loads(relogin_cfg_path.read_text(encoding="utf-8")) if relogin_cfg_path.is_file() else {}
         live = {canonical(e) for a in aa for e in b.account_emails(a)}
         pending = {
@@ -787,6 +912,8 @@ def run_relogin_batch(
                 if current.get("write_started"):
                     halt(current, "write_requires_review")
                 raise
+            finally:
+                invalidate_read_caches()
 
     def process_item(index: int, target: dict[str, Any]) -> None:
         aid = int(target["id"])
@@ -840,8 +967,15 @@ def run_relogin_batch(
             emit("stage", account_id=aid, stage=val)
 
         try:
-            c = ns["admin"]()
-            a = ns["account"](c, aid)
+            c = get_admin()
+            try:
+                a = ns["account"](c, aid)
+            except Exception as exc:
+                if getattr(exc, "status", None) == 401 or "401" in str(exc):
+                    c = get_admin(refresh=True)
+                    a = ns["account"](c, aid)
+                else:
+                    raise
             old_proxy_id = a.get("proxy_id")
             if banned_group_id in {int(g) for g in (a.get("group_ids") or [])}:
                 raise ProtocolError("Already banned", "already_banned")
@@ -849,10 +983,8 @@ def run_relogin_batch(
                 raise ProtocolError("Account type changed", "account_changed")
             if a.get("status") != "error":
                 raise ProtocolError("No longer error", "account_not_error")
-            ops_list = c.request("GET", b.OPS + "/accounts").get("accounts") or []
-            current_op = next((o for o in ops_list if int(o.get("account_id") or 0) == aid), {})
-            task = current_op.get("task") or current_op.get("latest_task") or {}
-            if task.get("status") in ("queued", "running", "pending", "callback_processing"):
+            current_op = get_account_op_status(aid)
+            if str(current_op.get("active_task_status") or "").strip().lower() in ("queued", "running", "pending", "callback_processing"):
                 raise ProtocolError("Account has an active task", "busy")
 
             old = raw_account(aid)
@@ -902,7 +1034,7 @@ def run_relogin_batch(
                             portal_lookup_invalid = True
                         emit("mailbox_lookup_unavailable", account_id=aid, code=err_c or "mailbox_unavailable")
 
-            all_accts = b.list_accounts(c)
+            all_accts, _ = get_inventory(c)
             conflict_accounts = find_identity_conflicts(all_accts, aid, entry.email, canonical, b.account_emails)
             if conflict_accounts:
                 raise ProtocolError("Confirmed email already belongs to another record", "existing_identity_conflict")
@@ -924,6 +1056,13 @@ def run_relogin_batch(
                     assert active_exits.get(route["exit_ip"]) == aid, "exit_lease_missing"
                     emit("network", account_id=aid, phase=info.get("phase"), country=info.get("country_code"), exit_ip=route["exit_ip"])
 
+            expected_ws = resolve_expected_workspace(
+                old.get("credentials") if isinstance(old.get("credentials"), dict) else {},
+                allow_upstream_id_change=allow_upstream_id_change,
+            )
+            if expected_ws:
+                emit("workspace_pinned", account_id=aid, workspace_id=expected_ws)
+
             rebound_count = 0
             while True:
                 try:
@@ -940,7 +1079,7 @@ def run_relogin_batch(
                         verify_exit_ip=False,
                         fallback_location=route,
                         mailbox_resolver=portal.resolver if portal else None,
-                        expected_workspace="",
+                        expected_workspace=expected_ws,
                         expected_factor_id=factor,
                     )
                     break
@@ -984,7 +1123,7 @@ def run_relogin_batch(
             plan_type = str(candidate.get("plan_type") or candidate.get("chatgpt_plan_type") or "").strip().lower()
             if plan_type == "free":
                 classification, gid = "free", free_group_id
-            elif plan_type in PAID_PLANS:
+            elif is_paid_plan(plan_type):
                 classification, gid = "paid", paid_group_id
             else:
                 raise ProtocolError("Unknown plan", "unknown_plan")
@@ -994,7 +1133,7 @@ def run_relogin_batch(
             write_private(batch_dir / f"account-{aid}-candidate.json", candidate)
 
             with committing(current):
-                all_accts_now = b.list_accounts(c)
+                all_accts_now = list_accounts_safe(c)
                 conflict_accounts = find_identity_conflicts(
                     all_accts_now,
                     aid,
@@ -1178,6 +1317,7 @@ def run_relogin_batch(
                 state["active_workers"].pop(str(aid), None)
                 save_state()
             emit("account_result", account_id=aid, status=result["status"], code=result.get("code", ""), stage=result.get("stage", ""), extra_403_attempts=result.get("extra_403_attempts", 0))
+        return result
 
     def _on_signal(signum: int, frame: Any) -> None:
         draining.set()
@@ -1192,39 +1332,99 @@ def run_relogin_batch(
         with ns["lease"](str(route_lock_path), STOP):
             save_state()
             emit("batch_started", total=len(targets), max_concurrency=workers, per_exit_concurrency=1)
+            original_ids = {int(t["id"]) for t in targets}
             queue = iter(enumerate(targets, 1))
+            vip_buffer: collections.deque[dict[str, Any]] = collections.deque()
+            seen_ids: set[int] = set()
+            vip_dispatched_ids: set[int] = set()
+            next_vip_idx = len(targets)
             exhausted = False
-            pending: dict[Any, dict[str, Any]] = {}
+            pending: dict[Any, tuple[dict[str, Any], bool]] = {}
+
+            def _pull_vip_preempt() -> None:
+                if vip_pop_fn is None or state.get("halted") or draining.is_set():
+                    return
+                if deadline is not None and time.monotonic() >= deadline:
+                    return
+                try:
+                    popped = vip_pop_fn(set(seen_ids)) or []
+                except Exception as exc:
+                    emit("vip_preempt_poll_error", error=f"{type(exc).__name__}:{str(exc)[:100]}")
+                    return
+                for vt in popped:
+                    if not isinstance(vt, dict) or vt.get("id") is None:
+                        continue
+                    vaid = int(vt["id"])
+                    if vaid in seen_ids or any(int(x["id"]) == vaid for x in vip_buffer):
+                        continue
+                    vip_buffer.append(dict(vt))
+
             with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="daily-relogin") as pool:
                 while True:
-                    while not exhausted and len(pending) < workers:
+                    _pull_vip_preempt()
+                    while len(pending) < workers:
                         if state.get("halted") or draining.is_set() or (deadline is not None and time.monotonic() >= deadline):
-                            for _, rem_t in queue:
-                                state["results"].append({
-                                    "account_id": int(rem_t["id"]),
-                                    "name": str(rem_t.get("name") or ""),
-                                    "status": "deferred_timeout",
-                                    "stage": "queue",
-                                    "code": "deferred_timeout",
-                                    "raw_code": "",
-                                })
-                            exhausted = True
+                            if not exhausted:
+                                for _, rem_t in queue:
+                                    raid = int(rem_t["id"])
+                                    if raid in seen_ids:
+                                        continue
+                                    seen_ids.add(raid)
+                                    state["results"].append({
+                                        "account_id": raid,
+                                        "name": str(rem_t.get("name") or ""),
+                                        "status": "deferred_timeout",
+                                        "stage": "queue",
+                                        "code": "deferred_timeout",
+                                        "raw_code": "",
+                                    })
+                                exhausted = True
+                            break
+                        if vip_buffer:
+                            vitem = vip_buffer.popleft()
+                            vaid = int(vitem["id"])
+                            if vaid in seen_ids:
+                                continue
+                            seen_ids.add(vaid)
+                            vip_dispatched_ids.add(vaid)
+                            next_vip_idx += 1
+                            if vaid not in original_ids:
+                                with io_lock:
+                                    state["total"] = int(state.get("total") or 0) + 1
+                                    save_state()
+                            emit("vip_preempt_started", account_id=vaid, name=str(vitem.get("name") or ""))
+                            pending[pool.submit(process_item, next_vip_idx, vitem)] = (vitem, True)
+                            continue
+                        if exhausted:
                             break
                         try:
                             idx, item = next(queue)
                         except StopIteration:
                             exhausted = True
                             break
-                        pending[pool.submit(process_item, idx, item)] = item
+                        aid = int(item["id"])
+                        if aid in seen_ids:
+                            continue
+                        seen_ids.add(aid)
+                        pending[pool.submit(process_item, idx, item)] = (item, False)
                     if not pending:
+                        _pull_vip_preempt()
+                        if vip_buffer and not state.get("halted") and not draining.is_set() and (deadline is None or time.monotonic() < deadline):
+                            continue
                         break
                     done_futs, _ = wait(pending, timeout=1.0, return_when=FIRST_COMPLETED)
                     for fut in done_futs:
-                        pending.pop(fut, None)
+                        done_item, is_vip = pending.pop(fut)
                         try:
-                            fut.result()
+                            res_obj = fut.result()
                         except Exception as exc:
                             halt(None, getattr(exc, "code", "") or type(exc).__name__)
+                            continue
+                        if is_vip and on_vip_result_fn is not None and isinstance(res_obj, dict):
+                            try:
+                                on_vip_result_fn(dict(res_obj))
+                            except Exception as exc:
+                                emit("vip_preempt_callback_error", account_id=int(done_item["id"]), error=f"{type(exc).__name__}:{str(exc)[:100]}")
             state["finished"] = _stamp()
             save_state()
             emit("batch_finished", total=len(state["results"]), halted=state["halted"])

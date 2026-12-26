@@ -31,6 +31,7 @@ from common.io_utils import load_ops_env
 from common.ledger import record_change
 from common.proxy_capacity import DEFAULT_CAPACITY_TIERS, normalize_capacity_tiers
 from common.qq_notify import ALLOWED_GROUP_ID, send_qq_group as _send_qq_group, upload_qq_group_file
+from common.vip_relogin_queue import DEFAULT_VIP_QUEUE_PATH, pop_vip_relogin_items, remove_vip_relogin_ids
 from proxy_failover import ProxyFailoverManager, is_proxy_failover_code, load_watchdog_capacity_tiers
 from relogin_engine import BAN_CONFIRMED_CODES, format_created_at_cst, run_relogin_batch
 
@@ -46,6 +47,8 @@ VENV_PYTHON = Path("/opt/sub2api-login/current/.venv/bin/python")
 OPENCODE_BIN = Path("/root/.opencode/bin/opencode")
 OPENCODE_DIR = BASE_DIR / "opencode-runner"
 LOG_DIR = Path("/var/log/sub2api-daily-relogin")
+QUEUE_STATE_PATH = LOG_DIR / "relogin-queue-state.json"
+RELOGIN_CFG_PATH = Path("/etc/sub2api-login/relogin.json")
 WORK_ROOT = Path("/var/lib/sub2api-profile-login")
 ENV_PATH = Path("/opt/sub2api-check/.env")
 LOCK_PATH = Path("/run/sub2api-daily-relogin.lock")
@@ -55,6 +58,35 @@ CONFIG_PATHS = (
 )
 DEFAULT_FREE_GROUP_NAME = "free分组"
 DEFAULT_BANNED_GROUP_NAME = "已封号"
+
+# Persistent non-ban failures that cannot self-heal every 2 hours and would starve the queue if retried blindly.
+STICKY_FAILURE_CODES = frozenset({
+    "portal_credentials_invalid",
+    "existing_identity_conflict",
+    "invalid_password",
+    "incorrect_password",
+    "invalid_username_or_password",
+    "mfa_invalid_code",
+    "totp_secret_required",
+    "factor_binding_required",
+    "phone_required",
+    "workspace_selection_required",
+    "workspace_not_found",
+    "workspace_mismatch",
+    "workspace_plan_mismatch",
+    "workspace_data_missing",
+    "plan_downgrade_blocked",
+    "identity_mismatch",
+    "unknown_plan",
+})
+# Slow mailbox OTP timeout codes (each consumes ~4-5 min of worker budget).
+MAILBOX_FAILURE_CODES = frozenset({
+    "mailbox",
+    "mailbox_required",
+    "portal_unconfirmed",
+    "portal_pending",
+    "mailboxerror",
+})
 
 PRIMARY_MODEL = "sub2api-local/gpt-6.1-terra"
 FALLBACK_MODEL = "opencode/hy4-flash-free"
@@ -128,8 +160,12 @@ def load_daily_relogin_config(
         "max_concurrency": 2,
         "extra_403_attempts": 1,
         "allow_upstream_id_change": True,
-        "max_runtime_seconds": 3600,
+        "max_runtime_seconds": 0,
         "quiet_when_idle": True,
+        "preflight_skip_missing_credentials": True,
+        "sticky_failure_cooldown_hours": 24,
+        "mailbox_failure_cooldown_hours": 12,
+        "transient_repeat_cooldown_hours": 4,
     }
     for path in config_paths:
         if not path.is_file():
@@ -139,7 +175,14 @@ def load_daily_relogin_config(
             for k in ("free_group_name", "free_group_id", "banned_group_name", "banned_group_id", "relogin_engine_mode"):
                 if k in data and data[k] not in (None, ""):
                     cfg[k] = data[k]
-            for ik in ("max_concurrency", "extra_403_attempts", "max_runtime_seconds"):
+            for ik in (
+                "max_concurrency",
+                "extra_403_attempts",
+                "max_runtime_seconds",
+                "sticky_failure_cooldown_hours",
+                "mailbox_failure_cooldown_hours",
+                "transient_repeat_cooldown_hours",
+            ):
                 if ik in data and isinstance(data[ik], int) and not isinstance(data[ik], bool):
                     cfg[ik] = data[ik]
             for bk in (
@@ -148,6 +191,7 @@ def load_daily_relogin_config(
                 "quarantine_proxy_cleanup_enabled",
                 "allow_upstream_id_change",
                 "quiet_when_idle",
+                "preflight_skip_missing_credentials",
             ):
                 if bk in data and isinstance(data[bk], bool):
                     cfg[bk] = data[bk]
@@ -400,11 +444,14 @@ def fetch_error_openai_oauth_accounts(
     sql = f"""
     SELECT COALESCE(json_agg(x ORDER BY x.id DESC), '[]'::json) FROM (
       SELECT a.id, a.name, a.status, a.schedulable, a.proxy_id, a.created_at,
+             a.updated_at AS account_updated_at,
              a.credentials->>'email' AS cred_email,
              left(coalesce(a.error_message, ''), 160) AS error_preview,
              p.name AS proxy_name, p.status AS proxy_status,
              p.host AS proxy_host, p.port AS proxy_port,
              (rc.account_id IS NOT NULL) AS has_reauth_cfg,
+             rc.login_email AS reauth_login_email,
+             rc.updated_at AS reauth_updated_at,
              (coalesce(rc.password_ciphertext, '') <> '') AS has_pw,
              (coalesce(rc.totp_secret_ciphertext, '') <> '') AS has_totp,
              (coalesce(rc.otp_url_ciphertext, '') <> '') AS has_otp_url,
@@ -420,6 +467,431 @@ def fetch_error_openai_oauth_accounts(
     ) x;
     """
     return pg_query_json(pg_env, sql)
+
+
+def fetch_error_openai_oauth_accounts_by_ids(
+    pg_env: dict[str, str],
+    account_ids: list[int] | set[int],
+    excluded_group_ids: tuple[int, ...] = (),
+) -> list[dict[str, Any]]:
+    ids = sorted({int(x) for x in (account_ids or [])})
+    if not ids:
+        return []
+    id_in = ",".join(str(x) for x in ids)
+    excl_clause = ""
+    if excluded_group_ids:
+        ex_list = ",".join(str(int(gid)) for gid in excluded_group_ids)
+        excl_clause = f"""
+        AND NOT EXISTS (
+          SELECT 1 FROM account_groups ag
+          WHERE ag.account_id = a.id
+            AND ag.group_id IN ({ex_list})
+        )"""
+    sql = f"""
+    SELECT COALESCE(json_agg(x ORDER BY x.id DESC), '[]'::json) FROM (
+      SELECT a.id, a.name, a.status, a.schedulable, a.proxy_id, a.created_at,
+             a.updated_at AS account_updated_at,
+             a.credentials->>'email' AS cred_email,
+             left(coalesce(a.error_message, ''), 160) AS error_preview,
+             p.name AS proxy_name, p.status AS proxy_status,
+             p.host AS proxy_host, p.port AS proxy_port,
+             (rc.account_id IS NOT NULL) AS has_reauth_cfg,
+             rc.login_email AS reauth_login_email,
+             rc.updated_at AS reauth_updated_at,
+             (coalesce(rc.password_ciphertext, '') <> '') AS has_pw,
+             (coalesce(rc.totp_secret_ciphertext, '') <> '') AS has_totp,
+             (coalesce(rc.otp_url_ciphertext, '') <> '') AS has_otp_url,
+             coalesce(tg.auto_relogin_exhausted, false) AS auto_relogin_exhausted
+      FROM accounts a
+      LEFT JOIN proxies p ON p.id = a.proxy_id AND p.deleted_at IS NULL
+      LEFT JOIN openai_oauth_reauth_configs rc ON rc.account_id = a.id
+      LEFT JOIN account_token_guard_v2_accounts tg ON tg.account_id = a.id
+      WHERE a.deleted_at IS NULL
+        AND a.id IN ({id_in})
+        AND a.platform = 'openai'
+        AND a.type = 'oauth'
+        AND a.status = 'error'{excl_clause}
+    ) x;
+    """
+    return pg_query_json(pg_env, sql)
+
+
+def format_vip_relogin_result_message(
+    outcomes: list[dict[str, Any]],
+    *,
+    preempted: bool = False,
+    ts_cst: str = "",
+) -> str:
+    """Format concise QQ group notification for Business 401 instant/preempted auto-relogin results."""
+    stamp = ts_cst or datetime.now(TZ_SHANGHAI).strftime("%Y-%m-%d %H:%M:%S")
+    title = "[Sub2API Business 401 优先插队补登结果]" if preempted else "[Sub2API Business 401 自动补登结果]"
+    lines = [f"{title} {stamp.replace(' CST', '')}"]
+    for row in outcomes:
+        aid = int(row["account_id"])
+        name = str(row.get("name") or "")
+        st = str(row.get("status") or "failed")
+        code = str(row.get("code") or "")
+        raw_code = str(row.get("raw_code") or "")
+        if st == "succeeded":
+            cls = str(row.get("classification") or "")
+            plan = str(row.get("plan_type") or "")
+            pid = row.get("proxy_id")
+            old_pid = row.get("old_proxy_id")
+            pname = str(row.get("proxy_name") or "")
+            ip = str(row.get("exit_ip") or "")
+            lat = row.get("latency_ms")
+            if cls == "free":
+                lines.append(f"- ⚠️ #{aid}「{name}」登录后识别为 free，已移入 free 分组并暂停调度")
+            else:
+                route_bits: list[str] = []
+                if pid is not None:
+                    if old_pid is not None and old_pid != pid:
+                        route_bits.append(f"已换代理 #{old_pid}→#{pid}")
+                    else:
+                        route_bits.append(f"沿用代理 #{pid}")
+                if pname:
+                    route_bits.append(pname)
+                if ip:
+                    route_bits.append(f"出口 {ip}")
+                if lat is not None:
+                    route_bits.append(f"OpenAI {lat}ms")
+                route_txt = f"（{'，'.join(route_bits)}）" if route_bits else ""
+                plan_txt = f"[{plan}] " if plan else ""
+                lines.append(f"- ✅ #{aid}「{name}」{plan_txt}已自动补登恢复可用{route_txt}")
+        elif st == "moved_banned":
+            ban_c = raw_code or code or "banned"
+            grp = str(row.get("target_group_name") or DEFAULT_BANNED_GROUP_NAME)
+            lines.append(f"- ⛔ #{aid}「{name}」确认封禁({ban_c})，已移入「{grp}」并解绑代理")
+        elif st == "skipped":
+            reason = row.get("reason_zh") or reason_label_zh(code, raw_code, str(row.get("stage") or ""))
+            lines.append(f"- ⏭️ #{aid}「{name}」跳过：{reason}")
+        else:
+            reason = row.get("reason_zh") or reason_label_zh(code, raw_code, str(row.get("stage") or ""))
+            lines.append(f"- ❌ #{aid}「{name}」自动补登失败（{reason}），已进入冷却防重复重试，请按需人工核查")
+    return "\n".join(lines)[:2300]
+
+
+def _parse_ts(raw: Any) -> float:
+    if raw is None or raw == "":
+        return 0.0
+    if isinstance(raw, (int, float)):
+        return float(raw)
+    text = str(raw).strip()
+    if not text:
+        return 0.0
+    if text.endswith(" CST"):
+        try:
+            dt_obj = datetime.strptime(text[:-4].strip(), "%Y-%m-%d %H:%M:%S").replace(tzinfo=TZ_SHANGHAI)
+            return dt_obj.timestamp()
+        except ValueError:
+            pass
+    try:
+        dt_obj = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if dt_obj.tzinfo is None:
+            dt_obj = dt_obj.replace(tzinfo=timezone.utc)
+        return dt_obj.timestamp()
+    except ValueError:
+        return 0.0
+
+
+def load_relogin_mailboxes(relogin_cfg_path: Path = RELOGIN_CFG_PATH) -> dict[str, str]:
+    """Read configured mailbox lookup map (email -> https url) solely for local credential-presence checks."""
+    if not relogin_cfg_path.is_file():
+        return {}
+    try:
+        data = json.loads(relogin_cfg_path.read_text(encoding="utf-8"))
+        raw = data.get("mailboxes") if isinstance(data, dict) else {}
+        if not isinstance(raw, dict):
+            return {}
+        return {
+            str(k).strip().lower(): str(v).strip()
+            for k, v in raw.items()
+            if str(k).strip() and isinstance(v, str) and str(v).strip().startswith("https://")
+        }
+    except Exception:
+        return {}
+
+
+def target_has_relogin_credentials(target: dict[str, Any], mailboxes: dict[str, str] | None = None) -> bool:
+    """Return True if an error target has usable local relogin credentials (pw+totp or otp_url/mailbox)."""
+    if not target.get("has_reauth_cfg"):
+        return False
+    if target.get("has_pw") and target.get("has_totp"):
+        return True
+    if target.get("has_otp_url"):
+        return True
+    if mailboxes:
+        login_email = str(target.get("reauth_login_email") or target.get("cred_email") or "").strip().lower()
+        if login_email and str(mailboxes.get(login_email) or "").startswith("https://"):
+            return True
+    return False
+
+
+def partition_missing_credentials(
+    targets: list[dict[str, Any]],
+    *,
+    mailboxes: dict[str, str] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Split error targets into (has_creds_targets, preflight_missing_outcomes) without hitting Admin API."""
+    eligible: list[dict[str, Any]] = []
+    missing_outcomes: list[dict[str, Any]] = []
+    for t in targets:
+        if target_has_relogin_credentials(t, mailboxes=mailboxes):
+            eligible.append(t)
+            continue
+        email = str(t.get("reauth_login_email") or t.get("cred_email") or "").strip().lower()
+        missing_outcomes.append({
+            "account_id": int(t["id"]),
+            "name": str(t.get("name") or ""),
+            "listed_email": email,
+            "email": email,
+            "created_at_cst": format_created_at_cst(t.get("created_at")),
+            "status": "failed",
+            "stage": "preflight",
+            "code": "credentials_missing",
+            "raw_code": "credentials_missing",
+            "upstream_status": None,
+            "proxy_id": t.get("proxy_id"),
+            "proxy_name": str(t.get("proxy_name") or ""),
+            "proxy_status": str(t.get("proxy_status") or ""),
+            "extra_403_attempts": 0,
+            "preflight_skipped_worker": True,
+            "reason_zh": reason_label_zh("credentials_missing", "credentials_missing", "preflight"),
+        })
+    return eligible, missing_outcomes
+
+
+def _cooldown_seconds_for_failure(
+    code: str,
+    fail_streak: int,
+    *,
+    sticky_cooldown_hours: int,
+    mailbox_cooldown_hours: int,
+    transient_repeat_cooldown_hours: int,
+) -> float:
+    c = str(code or "").strip().lower()
+    if c in STICKY_FAILURE_CODES:
+        return max(0, int(sticky_cooldown_hours)) * 3600.0
+    if c in MAILBOX_FAILURE_CODES:
+        return max(0, int(mailbox_cooldown_hours)) * 3600.0
+    if fail_streak >= 3:
+        return max(0, int(transient_repeat_cooldown_hours)) * 3600.0
+    return 0.0
+
+
+def seed_queue_state_from_summary(
+    summary: dict[str, Any],
+    *,
+    sticky_cooldown_hours: int = 24,
+    mailbox_cooldown_hours: int = 12,
+    transient_repeat_cooldown_hours: int = 4,
+) -> dict[str, Any]:
+    """Bootstrap queue cooldown state from the latest non-dry-run summary JSON so known blockers do not stall first run."""
+    accounts: dict[str, dict[str, Any]] = {}
+    if not isinstance(summary, dict) or summary.get("dry_run"):
+        return {"version": 1, "seeded_from": "", "accounts": accounts}
+    base_ts = _parse_ts(summary.get("run_at_cst"))
+    if base_ts <= 0:
+        return {"version": 1, "seeded_from": "", "accounts": accounts}
+    for grp in summary.get("failed_groups") or []:
+        code = str(grp.get("code") or "").strip().lower()
+        stage = str(grp.get("stage") or "").strip()
+        if not code or code in ("credentials_missing", "deferred_timeout"):
+            continue
+        cd_sec = _cooldown_seconds_for_failure(
+            code,
+            1,
+            sticky_cooldown_hours=sticky_cooldown_hours,
+            mailbox_cooldown_hours=mailbox_cooldown_hours,
+            transient_repeat_cooldown_hours=transient_repeat_cooldown_hours,
+        )
+        for acct in grp.get("accounts") or []:
+            aid = acct.get("account_id")
+            if aid is None:
+                continue
+            accounts[str(int(aid))] = {
+                "last_attempt_ts": base_ts,
+                "last_status": "failed",
+                "last_code": code,
+                "last_stage": stage,
+                "fail_streak": 1,
+                "cooldown_until_ts": (base_ts + cd_sec) if cd_sec > 0 else 0.0,
+            }
+    return {
+        "version": 1,
+        "seeded_from": str(summary.get("run_id") or ""),
+        "accounts": accounts,
+    }
+
+
+def load_queue_state(
+    state_path: Path = QUEUE_STATE_PATH,
+    *,
+    fallback_summary_path: Path | None = None,
+    sticky_cooldown_hours: int = 24,
+    mailbox_cooldown_hours: int = 12,
+    transient_repeat_cooldown_hours: int = 4,
+) -> dict[str, Any]:
+    if state_path.is_file():
+        try:
+            data = json.loads(state_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("accounts"), dict):
+                return data
+        except Exception:
+            pass
+    if fallback_summary_path is not None and fallback_summary_path.is_file():
+        try:
+            summary = json.loads(fallback_summary_path.read_text(encoding="utf-8"))
+            return seed_queue_state_from_summary(
+                summary,
+                sticky_cooldown_hours=sticky_cooldown_hours,
+                mailbox_cooldown_hours=mailbox_cooldown_hours,
+                transient_repeat_cooldown_hours=transient_repeat_cooldown_hours,
+            )
+        except Exception:
+            pass
+    return {"version": 1, "seeded_from": "", "accounts": {}}
+
+
+def plan_relogin_queue(
+    targets: list[dict[str, Any]],
+    queue_state: dict[str, Any],
+    *,
+    now_ts: float,
+    ignore_cooldown: bool = False,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Order runnable error targets fairly (fresh/deferred first) and skip accounts in failure cooldown."""
+    acct_map = queue_state.get("accounts") if isinstance(queue_state, dict) else {}
+    if not isinstance(acct_map, dict):
+        acct_map = {}
+
+    runnable_ranked: list[tuple[tuple[int, float, int], dict[str, Any]]] = []
+    cooldown_skipped: list[dict[str, Any]] = []
+
+    for t in targets:
+        aid = int(t["id"])
+        rec = acct_map.get(str(aid)) if isinstance(acct_map.get(str(aid)), dict) else None
+        last_attempt_ts = float((rec or {}).get("last_attempt_ts") or 0.0)
+        cooldown_until_ts = float((rec or {}).get("cooldown_until_ts") or 0.0)
+        last_status = str((rec or {}).get("last_status") or "").strip().lower()
+        last_code = str((rec or {}).get("last_code") or "").strip().lower()
+        fail_streak = int((rec or {}).get("fail_streak") or 0)
+
+        # If operator updated reauth config after the previous failure, immediately clear cooldown and prioritize.
+        reauth_updated_ts = _parse_ts(t.get("reauth_updated_at"))
+        config_updated = bool(rec and last_attempt_ts > 0 and reauth_updated_ts > last_attempt_ts + 1.0)
+        if config_updated:
+            rec = None
+            last_attempt_ts = 0.0
+            cooldown_until_ts = 0.0
+            last_status = ""
+            last_code = ""
+            fail_streak = 0
+
+        if not ignore_cooldown and cooldown_until_ts > now_ts:
+            until_cst = datetime.fromtimestamp(cooldown_until_ts, TZ_SHANGHAI).strftime("%m-%d %H:%M")
+            cooldown_skipped.append({
+                "account_id": aid,
+                "name": str(t.get("name") or ""),
+                "status": "skipped",
+                "stage": "queue_cooldown",
+                "code": "failure_cooldown",
+                "raw_code": last_code,
+                "cooldown_until_cst": until_cst,
+                "reason_zh": f"近期因 {last_code or 'failed'} 失败冷却中（至 {until_cst}），本轮暂跳过以优先处理其余账号",
+            })
+            continue
+
+        if not rec or last_status in ("", "deferred_timeout", "succeeded"):
+            bucket = 0
+        elif last_code not in STICKY_FAILURE_CODES and last_code not in MAILBOX_FAILURE_CODES and fail_streak <= 2:
+            bucket = 1
+        else:
+            bucket = 2
+        runnable_ranked.append(((bucket, last_attempt_ts, -aid), t))
+
+    runnable_ranked.sort(key=lambda pair: pair[0])
+    return [t for _, t in runnable_ranked], cooldown_skipped
+
+
+def update_queue_state_after_run(
+    queue_state: dict[str, Any],
+    outcomes: list[dict[str, Any]],
+    *,
+    now_ts: float,
+    sticky_cooldown_hours: int = 24,
+    mailbox_cooldown_hours: int = 12,
+    transient_repeat_cooldown_hours: int = 4,
+    active_error_ids: set[int] | None = None,
+) -> dict[str, Any]:
+    """Update persisted per-account failure streak, attempt time, and cooldown after a relogin run."""
+    old_accts = queue_state.get("accounts") if isinstance(queue_state, dict) else {}
+    accounts: dict[str, dict[str, Any]] = {
+        str(k): dict(v) for k, v in (old_accts or {}).items() if isinstance(v, dict)
+    }
+
+    for row in outcomes:
+        aid = row.get("account_id")
+        if aid is None:
+            continue
+        key = str(int(aid))
+        st = str(row.get("status") or "").strip().lower()
+        code = str(row.get("raw_code") or row.get("code") or "").strip().lower()
+        stage = str(row.get("stage") or "").strip()
+
+        if st in ("succeeded", "moved_banned", "moved_free"):
+            accounts.pop(key, None)
+            continue
+        if st == "skipped":
+            # Keep existing cooldown untouched (e.g., failure_cooldown / busy).
+            continue
+        if st == "deferred_timeout":
+            prev = accounts.get(key)
+            if prev:
+                prev["last_status"] = "deferred_timeout"
+            continue
+        if st == "failed":
+            if code == "credentials_missing":
+                accounts.pop(key, None)
+                continue
+            prev = accounts.get(key) or {}
+            prev_code = str(prev.get("last_code") or "").strip().lower()
+            streak = (int(prev.get("fail_streak") or 0) + 1) if prev_code == code else 1
+            cd_sec = _cooldown_seconds_for_failure(
+                code,
+                streak,
+                sticky_cooldown_hours=sticky_cooldown_hours,
+                mailbox_cooldown_hours=mailbox_cooldown_hours,
+                transient_repeat_cooldown_hours=transient_repeat_cooldown_hours,
+            )
+            accounts[key] = {
+                "last_attempt_ts": now_ts,
+                "last_status": "failed",
+                "last_code": code,
+                "last_stage": stage,
+                "fail_streak": streak,
+                "cooldown_until_ts": (now_ts + cd_sec) if cd_sec > 0 else 0.0,
+            }
+
+    if active_error_ids is not None:
+        stale_cutoff = now_ts - 7 * 86400.0
+        for key in list(accounts.keys()):
+            try:
+                kid = int(key)
+            except ValueError:
+                accounts.pop(key, None)
+                continue
+            if kid not in active_error_ids:
+                rec = accounts[key]
+                if float(rec.get("last_attempt_ts") or 0.0) < stale_cutoff:
+                    accounts.pop(key, None)
+
+    return {
+        "version": 1,
+        "updated_at_cst": datetime.fromtimestamp(now_ts, TZ_SHANGHAI).strftime("%Y-%m-%d %H:%M:%S CST"),
+        "seeded_from": str((queue_state or {}).get("seeded_from") or ""),
+        "accounts": accounts,
+    }
 
 
 def extract_plan_type(account: dict[str, Any]) -> str:
@@ -946,6 +1418,10 @@ def reason_label_zh(code: str, raw_code: str = "", stage: str = "") -> str:
         "mailbox": "邮箱取码失败或超时",
         "phone_required": "触发手机号验证，无法自动完成",
         "workspace_selection_required": "存在多个可选工作区，需人工选择",
+        "workspace_not_found": "原 Business/团队工作区不在当前授权列表中（疑似席位已失效或移除）",
+        "workspace_mismatch": "OAuth 返回账户与目标工作区 ID 不一致（已拦截保护）",
+        "workspace_plan_mismatch": "选中工作区后上游意外返回 Free 套餐（已拦截保护）",
+        "workspace_data_missing": "授权页面未返回工作区列表，需人工核查",
         "identity_mismatch": "OAuth 登录后上游账号 ID 与原记录不一致（已回滚保护）",
         "rate_limited": "上游限流（429）",
         "sentinel": "Sentinel 风控挑战失败",
@@ -967,6 +1443,7 @@ def reason_label_zh(code: str, raw_code: str = "", stage: str = "") -> str:
         "unknown_plan": "登录后套餐类型未知（未写入为成功）",
         "insufficient_proxy_capacity": "无符合分档容量及 1000ms OpenAI 延迟要求的可用代理",
         "batch_halted": "批次因写入异常中止，未派发该账号",
+        "failure_cooldown": "近期同类失败处于冷却期，本轮暂跳过优先处理其他账号",
     }
     return mapping.get(c, f"其他失败（阶段 {stage or 'unknown'}，码 {code or 'unknown'}）")
 
@@ -1057,6 +1534,11 @@ def format_fallback_report(summary: dict[str, Any]) -> str:
             lines.append(f"- {grp['reason_zh']}: {grp['count']} 个")
     elif counts["total_targets"] == 0:
         lines.append("当前没有需要处理的 OpenAI OAuth 报错账号。")
+
+    if int(counts.get("skipped_cooldown") or 0) > 0:
+        lines.append(
+            f"失败冷却暂跳过: {counts['skipped_cooldown']} 个（优先处理其余待补登账号，修改配置或冷却到期后自动重试）"
+        )
 
     free_failed = summary.get("free_failed_list") or []
     if free_failed:
@@ -1528,7 +2010,13 @@ def build_summary(
                 "change_id": row.get("change_id") or "",
             })
         elif st == "skipped":
-            skipped_list.append({"account_id": row["account_id"], "name": row["name"], "code": row["code"]})
+            skipped_list.append({
+                "account_id": row["account_id"],
+                "name": row["name"],
+                "code": row["code"],
+                "raw_code": row.get("raw_code") or "",
+                "cooldown_until_cst": row.get("cooldown_until_cst") or "",
+            })
         elif st == "deferred_timeout":
             deferred_list.append({"account_id": row["account_id"], "name": row["name"]})
         else:
@@ -1635,6 +2123,10 @@ def build_summary(
             "moved_banned": len(banned_moved_list),
             "failed": sum(len(v) for v in grouped.values()),
             "skipped": len(skipped_list),
+            "skipped_cooldown": sum(1 for x in skipped_list if x.get("code") == "failure_cooldown"),
+            "preflight_missing_credentials": sum(
+                1 for row in outcomes if row.get("preflight_skipped_worker") and row.get("code") == "credentials_missing"
+            ),
             "deferred": len(deferred_list),
             "free_targets": len(free_outcomes or []),
             "moved_free": len(free_moved_list),
@@ -1679,17 +2171,38 @@ def build_summary(
     }
 
 
+def resolve_run_deadline(
+    cli_max_minutes: int | None,
+    cfg: dict[str, Any] | None = None,
+    *,
+    now_mono: float | None = None,
+) -> float | None:
+    """Resolve monotonic soft deadline for a relogin run. <= 0 means run the full queue to completion."""
+    base = time.monotonic() if now_mono is None else float(now_mono)
+    if cli_max_minutes is not None:
+        return None if int(cli_max_minutes) <= 0 else (base + int(cli_max_minutes) * 60.0)
+    raw_sec = (cfg or {}).get("max_runtime_seconds", 0)
+    try:
+        max_sec = int(raw_sec)
+    except (TypeError, ValueError):
+        max_sec = 0
+    return None if max_sec <= 0 else (base + float(max_sec))
+
+
 def main() -> int:
     os.umask(0o077)
-    parser = argparse.ArgumentParser(description="Daily 12:00 CST Sub2API OpenAI OAuth relogin & group-quarantine runner.")
+    parser = argparse.ArgumentParser(description="Rolling 2-hour Sub2API OpenAI OAuth relogin & group-quarantine runner.")
     parser.add_argument("--dry-run", action="store_true", help="Plan and test AI analysis only; do not relogin or move accounts.")
     parser.add_argument("--no-send", action="store_true", help="Do not send QQ message; print report to stdout.")
-    parser.add_argument("--max-minutes", type=int, default=50, help="Soft runtime budget in minutes before wrapping up.")
+    parser.add_argument("--max-minutes", type=int, default=None, help="Optional soft runtime budget in minutes (0 = finish full queue; omitted uses config max_runtime_seconds).")
     parser.add_argument("--limit", type=int, default=0, help="Optional max accounts to process (0 = all).")
     parser.add_argument("--free-only", action="store_true", help="Only scan/move free accounts and report; skip error relogin.")
     parser.add_argument("--model-sync-only", action="store_true", help="Only check/sync upstream models for active OpenAI OAuth accounts and report.")
     parser.add_argument("--cleanup-proxies-only", action="store_true", help="Only unbind lingering proxies on accounts inside free/banned quarantine groups and report.")
     parser.add_argument("--force-send", action="store_true", help="Send QQ report even when all queues and actions are idle.")
+    parser.add_argument("--ignore-cooldown", action="store_true", help="Ignore persisted per-account failure cooldowns for this run.")
+    parser.add_argument("--vip-queue-only", action="store_true", help="Drain Business VIP 401 priority queue only (fast-lane instant relogin).")
+    parser.add_argument("--account-ids", default="", help="Comma-separated specific error account IDs to relogin in targeted fast-lane mode.")
     parser.add_argument("--upload-files-from", default="", help="Generate and upload .md detail files from an existing summary JSON without relogin/group move.")
     args = parser.parse_args()
 
@@ -1707,7 +2220,6 @@ def main() -> int:
     now_cst = datetime.now(TZ_SHANGHAI)
     run_id = now_cst.strftime("%Y%m%d-%H%M%S")
     run_at_cst = now_cst.strftime("%Y-%m-%d %H:%M:%S CST")
-    deadline = time.monotonic() + max(5, args.max_minutes) * 60
 
     env_vars = load_ops_env() or load_env_file(ENV_PATH)
 
@@ -1734,9 +2246,182 @@ def main() -> int:
 
     pg_env = docker_env("postgres15")
     cfg = load_daily_relogin_config()
+    deadline = resolve_run_deadline(args.max_minutes, cfg)
     quarantine_groups = resolve_quarantine_groups(pg_env, cfg)
     free_group = quarantine_groups["free"]
     banned_group = quarantine_groups["banned"]
+
+    explicit_ids = [int(tok.strip()) for tok in str(args.account_ids or "").split(",") if tok.strip().isdigit()]
+    if args.vip_queue_only or explicit_ids:
+        sticky_cd_h = int(cfg.get("sticky_failure_cooldown_hours", 24))
+        mailbox_cd_h = int(cfg.get("mailbox_failure_cooldown_hours", 12))
+        transient_cd_h = int(cfg.get("transient_repeat_cooldown_hours", 4))
+        if args.vip_queue_only:
+            popped_entries = pop_vip_relogin_items(queue_path=DEFAULT_VIP_QUEUE_PATH, max_items=20)
+            req_ids = sorted({int(it["account_id"]) for it in popped_entries if it.get("account_id") is not None})
+        else:
+            req_ids = sorted(set(explicit_ids))
+            remove_vip_relogin_ids(req_ids, queue_path=DEFAULT_VIP_QUEUE_PATH)
+
+        if not req_ids:
+            print(f"[{run_at_cst}] vip_queue_empty", flush=True)
+            return 0
+
+        vip_targets = fetch_error_openai_oauth_accounts_by_ids(
+            pg_env,
+            req_ids,
+            excluded_group_ids=(free_group["id"], banned_group["id"]),
+        )
+        if not vip_targets:
+            print(f"[{run_at_cst}] vip_targets_already_recovered req_ids={req_ids}", flush=True)
+            return 0
+
+        mailboxes = load_relogin_mailboxes()
+        run_vip_targets, vip_missing = partition_missing_credentials(vip_targets, mailboxes=mailboxes)
+        vip_outcomes: list[dict[str, Any]] = list(vip_missing)
+        if args.dry_run:
+            print(json.dumps({
+                "mode": "vip_fast_lane_dry_run",
+                "req_ids": req_ids,
+                "runnable_ids": [t["id"] for t in run_vip_targets],
+                "missing_cred_ids": [m["account_id"] for m in vip_missing],
+            }, ensure_ascii=False))
+            return 0
+
+        if run_vip_targets:
+            run_work_dir = WORK_ROOT / f"vip-{run_id}"
+            run_work_dir.mkdir(parents=True, exist_ok=True)
+            os.chmod(run_work_dir, 0o700)
+            cap_tiers = load_watchdog_capacity_tiers()
+            vip_deadline = time.monotonic() + 600 if deadline is None else min(deadline, time.monotonic() + 600)
+            batch_res = run_relogin_batch(
+                run_vip_targets,
+                batch_dir=run_work_dir,
+                free_group_id=int(free_group["id"]),
+                banned_group_id=int(banned_group["id"]),
+                paid_group_id=15,
+                max_concurrency=min(2, max(1, len(run_vip_targets))),
+                extra_403_attempts=int(cfg.get("extra_403_attempts", 1)),
+                allow_upstream_id_change=bool(cfg.get("allow_upstream_id_change", True)),
+                capacity_tiers=cap_tiers,
+                deadline=vip_deadline,
+            )
+            admin_client = load_admin_client()
+            for res in batch_res.get("outcomes") or []:
+                aid = int(res["account_id"])
+                st = str(res.get("status") or "failed")
+                code = str(res.get("code") or "")
+                raw_code = str(res.get("raw_code") or "")
+                tname = str(res.get("name") or "")
+                if st == "failed" and is_confirmed_ban(code, raw_code):
+                    moved_ok, before_state, move_msg = move_banned_account(
+                        admin_client,
+                        aid,
+                        banned_group["id"],
+                        banned_group["name"],
+                    )
+                    try:
+                        admin_client.request(
+                            "PATCH",
+                            f"/api/v1/admin/account-ops/token-guard-v2/accounts/{aid}/switches",
+                            {"enabled": False, "auto_relogin_enabled": False},
+                        )
+                    except Exception:
+                        pass
+                    if moved_ok and before_state is not None:
+                        try:
+                            record_change(
+                                actor="daily_relogin_vip",
+                                action="banned_quarantine",
+                                summary_zh=f"VIP 自动补登确认封禁({raw_code or code})：账号 #{aid} ({tname}) 移入「{banned_group['name']}」、解绑代理并暂停调度",
+                                items=[{
+                                    "account_id": aid,
+                                    "name": tname,
+                                    "ban_code": raw_code or code,
+                                    "prev_group_ids": before_state["prev_group_ids"],
+                                    "prev_proxy_id": before_state.get("prev_proxy_id"),
+                                    "target_group_id": banned_group["id"],
+                                    "target_group_name": banned_group["name"],
+                                }],
+                                backup_data={"before_accounts": [before_state]},
+                            )
+                        except Exception:
+                            pass
+                        vip_outcomes.append({
+                            "account_id": aid,
+                            "name": tname,
+                            "status": "moved_banned",
+                            "stage": res.get("stage", ""),
+                            "code": code,
+                            "raw_code": raw_code,
+                            "target_group_id": banned_group["id"],
+                            "target_group_name": banned_group["name"],
+                        })
+                        continue
+                    res["move_error"] = move_msg
+                out_row = dict(res)
+                out_row["reason_zh"] = res.get("reason_zh") or reason_label_zh(code, raw_code, str(res.get("stage", "")))
+                vip_outcomes.append(out_row)
+
+            # Sync upstream models for any newly recovered VIP accounts that carry an explicit model_mapping
+            succ_ids = {int(r["account_id"]) for r in vip_outcomes if r.get("status") == "succeeded" and r.get("classification") != "free"}
+            if succ_ids and cfg.get("model_sync_enabled", True):
+                try:
+                    ms_all = fetch_active_openai_oauth_model_mapping_accounts(
+                        pg_env,
+                        excluded_group_ids=(free_group["id"], banned_group["id"]),
+                    )
+                    ms_vip = [m for m in ms_all if int(m["id"]) in succ_ids]
+                    if ms_vip:
+                        check_and_sync_upstream_models(
+                            ms_vip,
+                            admin_client,
+                            dry_run=False,
+                            apply_sync=bool(cfg.get("model_sync_apply", True)),
+                            deadline=time.monotonic() + 120,
+                        )
+                except Exception:
+                    pass
+
+        # Merge VIP outcomes into shared relogin-queue-state.json WITHOUT pruning other accounts
+        try:
+            qstate_cur = load_queue_state(
+                QUEUE_STATE_PATH,
+                fallback_summary_path=LOG_DIR / "latest-summary.json",
+                sticky_cooldown_hours=sticky_cd_h,
+                mailbox_cooldown_hours=mailbox_cd_h,
+                transient_repeat_cooldown_hours=transient_cd_h,
+            )
+            qstate_next = update_queue_state_after_run(
+                qstate_cur,
+                vip_outcomes,
+                now_ts=time.time(),
+                sticky_cooldown_hours=sticky_cd_h,
+                mailbox_cooldown_hours=mailbox_cd_h,
+                transient_repeat_cooldown_hours=transient_cd_h,
+                active_error_ids=None,
+            )
+            private_write_json(QUEUE_STATE_PATH, qstate_next)
+        except Exception:
+            pass
+
+        vip_summary_path = LOG_DIR / f"vip-relogin-{run_id}.json"
+        private_write_json(vip_summary_path, {
+            "run_id": run_id,
+            "run_at_cst": run_at_cst,
+            "req_ids": req_ids,
+            "outcomes": vip_outcomes,
+        })
+
+        notify_outcomes = [r for r in vip_outcomes if not (r.get("status") == "skipped" and r.get("code") == "account_not_error")]
+        if notify_outcomes:
+            msg = format_vip_relogin_result_message(notify_outcomes, preempted=False, ts_cst=run_at_cst)
+            if args.no_send:
+                print(msg)
+            else:
+                send_qq_group(env_vars, msg, retries=3)
+        print(f"[{run_at_cst}] vip_fast_lane_done req_ids={req_ids} outcomes={[(r['account_id'], r.get('status'), r.get('code')) for r in vip_outcomes]}", flush=True)
+        return 0
 
     if args.model_sync_only or args.cleanup_proxies_only:
         free_targets = []
@@ -1828,6 +2513,18 @@ def main() -> int:
                     "error": move_msg,
                 })
 
+    sticky_cd_h = int(cfg.get("sticky_failure_cooldown_hours", 24))
+    mailbox_cd_h = int(cfg.get("mailbox_failure_cooldown_hours", 12))
+    transient_cd_h = int(cfg.get("transient_repeat_cooldown_hours", 4))
+    queue_state = load_queue_state(
+        QUEUE_STATE_PATH,
+        fallback_summary_path=LOG_DIR / "latest-summary.json",
+        sticky_cooldown_hours=sticky_cd_h,
+        mailbox_cooldown_hours=mailbox_cd_h,
+        transient_repeat_cooldown_hours=transient_cd_h,
+    )
+    now_ts = time.time()
+
     if args.dry_run:
         for ft in free_targets:
             free_outcomes.append({
@@ -1838,13 +2535,22 @@ def main() -> int:
                 "schedulable": bool(ft.get("schedulable")),
                 "plan_type": ft.get("plan_type") or "free",
             })
-        for t in targets:
-            has_pw_totp = bool(t.get("has_reauth_cfg") and t.get("has_pw") and t.get("has_totp"))
-            has_otp = bool(t.get("has_reauth_cfg") and t.get("has_otp_url"))
-            if not has_pw_totp and not has_otp:
-                code = "credentials_missing"
-            else:
-                code = "dry_run_would_relogin"
+        mailboxes = load_relogin_mailboxes()
+        if cfg.get("preflight_skip_missing_credentials", True):
+            cred_targets, missing_outcomes = partition_missing_credentials(targets, mailboxes=mailboxes)
+            outcomes.extend(missing_outcomes)
+        else:
+            cred_targets = list(targets)
+        ordered_targets, cooldown_skipped = plan_relogin_queue(
+            cred_targets,
+            queue_state,
+            now_ts=now_ts,
+            ignore_cooldown=args.ignore_cooldown,
+        )
+        outcomes.extend(cooldown_skipped)
+        for t in ordered_targets:
+            has_cred = target_has_relogin_credentials(t, mailboxes=mailboxes)
+            code = "dry_run_would_relogin" if has_cred else "credentials_missing"
             outcomes.append({
                 "account_id": t["id"],
                 "name": t["name"],
@@ -1922,22 +2628,102 @@ def main() -> int:
 
         engine_mode = str(cfg.get("relogin_engine_mode") or "v2_inplace").strip().lower()
         if engine_mode == "v2_inplace" and targets:
+            mailboxes = load_relogin_mailboxes()
+            if cfg.get("preflight_skip_missing_credentials", True):
+                cred_targets, missing_outcomes = partition_missing_credentials(targets, mailboxes=mailboxes)
+                outcomes.extend(missing_outcomes)
+            else:
+                cred_targets = list(targets)
+            run_targets, cooldown_skipped = plan_relogin_queue(
+                cred_targets,
+                queue_state,
+                now_ts=now_ts,
+                ignore_cooldown=args.ignore_cooldown,
+            )
+            outcomes.extend(cooldown_skipped)
             cap_tiers = load_watchdog_capacity_tiers()
-            batch_res = run_relogin_batch(
-                targets,
-                batch_dir=run_work_dir,
-                free_group_id=int(free_group["id"]),
-                banned_group_id=int(banned_group["id"]),
-                paid_group_id=15,
-                max_concurrency=int(cfg.get("max_concurrency", 2)),
-                extra_403_attempts=int(cfg.get("extra_403_attempts", 1)),
-                allow_upstream_id_change=bool(cfg.get("allow_upstream_id_change", True)),
-                capacity_tiers=cap_tiers,
-                deadline=deadline,
+            target_ids_known = {int(t["id"]) for t in targets}
+
+            def _vip_pop_cb(seen_ids: set[int]) -> list[dict[str, Any]]:
+                popped = pop_vip_relogin_items(
+                    queue_path=DEFAULT_VIP_QUEUE_PATH,
+                    max_items=2,
+                    exclude_ids=seen_ids,
+                )
+                if not popped:
+                    return []
+                pop_ids = [int(it["account_id"]) for it in popped if it.get("account_id") is not None]
+                fresh = fetch_error_openai_oauth_accounts_by_ids(
+                    pg_env,
+                    pop_ids,
+                    excluded_group_ids=(free_group["id"], banned_group["id"]),
+                )
+                eligible = [t for t in fresh if target_has_relogin_credentials(t, mailboxes=mailboxes)]
+                for t in eligible:
+                    tid = int(t["id"])
+                    if tid not in target_ids_known:
+                        target_ids_known.add(tid)
+                        targets.append(t)
+                return eligible
+
+            def _vip_result_cb(res_row: dict[str, Any]) -> None:
+                try:
+                    qcur = load_queue_state(
+                        QUEUE_STATE_PATH,
+                        fallback_summary_path=LOG_DIR / "latest-summary.json",
+                        sticky_cooldown_hours=sticky_cd_h,
+                        mailbox_cooldown_hours=mailbox_cd_h,
+                        transient_repeat_cooldown_hours=transient_cd_h,
+                    )
+                    qnext = update_queue_state_after_run(
+                        qcur,
+                        [res_row],
+                        now_ts=time.time(),
+                        sticky_cooldown_hours=sticky_cd_h,
+                        mailbox_cooldown_hours=mailbox_cd_h,
+                        transient_repeat_cooldown_hours=transient_cd_h,
+                        active_error_ids=None,
+                    )
+                    private_write_json(QUEUE_STATE_PATH, qnext)
+                except Exception:
+                    pass
+                if args.no_send or args.dry_run:
+                    return
+                if res_row.get("status") == "skipped" and res_row.get("code") == "account_not_error":
+                    return
+                msg = format_vip_relogin_result_message(
+                    [res_row],
+                    preempted=True,
+                    ts_cst=datetime.now(TZ_SHANGHAI).strftime("%Y-%m-%d %H:%M:%S CST"),
+                )
+                try:
+                    send_qq_group(env_vars, msg, retries=2)
+                except Exception:
+                    pass
+
+            batch_res = (
+                run_relogin_batch(
+                    run_targets,
+                    batch_dir=run_work_dir,
+                    free_group_id=int(free_group["id"]),
+                    banned_group_id=int(banned_group["id"]),
+                    paid_group_id=15,
+                    max_concurrency=int(cfg.get("max_concurrency", 2)),
+                    extra_403_attempts=int(cfg.get("extra_403_attempts", 1)),
+                    allow_upstream_id_change=bool(cfg.get("allow_upstream_id_change", True)),
+                    capacity_tiers=cap_tiers,
+                    deadline=deadline,
+                    vip_pop_fn=_vip_pop_cb,
+                    on_vip_result_fn=_vip_result_cb,
+                )
+                if run_targets
+                else {"outcomes": [], "special_error_records": [], "halted_reason": ""}
             )
             halted_reason = str(batch_res.get("halted_reason") or "")
             special_error_records = list(batch_res.get("special_error_records") or [])
             id_changed_ledger: list[dict[str, Any]] = []
+            # Refresh admin session after potentially long full-queue relogin batches before quarantine/model-sync API writes.
+            admin_client = load_admin_client()
 
             for res in batch_res.get("outcomes") or []:
                 aid = int(res["account_id"])
@@ -2061,10 +2847,30 @@ def main() -> int:
                     )
                 except Exception:
                     pass
+            try:
+                latest_qstate = load_queue_state(
+                    QUEUE_STATE_PATH,
+                    fallback_summary_path=LOG_DIR / "latest-summary.json",
+                    sticky_cooldown_hours=sticky_cd_h,
+                    mailbox_cooldown_hours=mailbox_cd_h,
+                    transient_repeat_cooldown_hours=transient_cd_h,
+                )
+                updated_qstate = update_queue_state_after_run(
+                    latest_qstate,
+                    outcomes,
+                    now_ts=time.time(),
+                    sticky_cooldown_hours=sticky_cd_h,
+                    mailbox_cooldown_hours=mailbox_cd_h,
+                    transient_repeat_cooldown_hours=transient_cd_h,
+                    active_error_ids={int(t["id"]) for t in targets},
+                )
+                private_write_json(QUEUE_STATE_PATH, updated_qstate)
+            except Exception:
+                pass
         elif engine_mode != "v2_inplace":
             for idx, t in enumerate(targets):
                 aid = int(t["id"])
-                if time.monotonic() >= deadline or halted_reason:
+                if (deadline is not None and time.monotonic() >= deadline) or halted_reason:
                     outcomes.append({
                         "account_id": aid,
                         "name": t["name"],
@@ -2206,7 +3012,7 @@ def main() -> int:
                     admin_client,
                     dry_run=False,
                     apply_sync=bool(cfg.get("model_sync_apply", True)),
-                    deadline=time.monotonic() + 300,
+                    deadline=time.monotonic() + 600,
                 )
 
     summary = build_summary(

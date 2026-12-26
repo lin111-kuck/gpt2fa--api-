@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Sync AstrBot group-history plugin and compose template onto 199.102.218.200."""
+"""Sync AstrBot group-history plugin onto the QQ bot host (co-located on 154.40.41.190; migrated from 199.102.218.200)."""
 from __future__ import annotations
 
 import argparse

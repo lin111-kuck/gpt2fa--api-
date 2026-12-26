@@ -1,0 +1,16 @@
+[Unit]
+Description=Sub2API VIP Business 401 Instant Relogin Runner
+After=network-online.target docker.service sub2api-profile-login.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+WorkingDirectory=/opt/sub2api-ops/current/services/daily_relogin
+Environment=PYTHONPATH=/opt/sub2api-ops/current
+Environment=SUB2API_OPS_ROOT=/opt/sub2api-ops/current
+Environment=SUB2API_OPS_ENV=/etc/sub2api-ops/secrets.env
+StandardInput=null
+TimeoutStartSec=900
+UMask=0077
+ExecStart=/opt/sub2api-login/current/.venv/bin/python -B /opt/sub2api-ops/current/services/daily_relogin/daily_relogin.py --vip-queue-only

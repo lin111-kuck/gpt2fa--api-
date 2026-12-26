@@ -2347,9 +2347,580 @@ class Sub2ApiOpsTests(unittest.TestCase):
         self.assertNotIn("SUPER_SECRET_PASSWORD", docs["special_errors"])
         self.assertIn("后台录入时间", docs["special_errors"])
 
-        # Timer runs every 2 hours in Asia/Shanghai
+        # Timer uses rolling 2-hour cooldown after each full run completes (no fixed OnCalendar clock)
         timer_txt = (REPO_ROOT / "systemd" / "sub2api-daily-relogin.timer").read_text(encoding="utf-8")
-        self.assertIn("OnCalendar=*-*-* 00/2:00:00 Asia/Shanghai", timer_txt)
+        self.assertIn("OnUnitInactiveSec=2h", timer_txt)
+        self.assertIn("OnBootSec=10min", timer_txt)
+        self.assertNotIn("OnCalendar=", timer_txt)
+        svc_txt = (REPO_ROOT / "systemd" / "sub2api-daily-relogin.service").read_text(encoding="utf-8")
+        self.assertIn("TimeoutStartSec=28800", svc_txt)
+
+        # Rolling full-queue deadline resolution: 0/default => None (finish whole queue before 2h cooldown starts)
+        cfg_ex = json.loads((REPO_ROOT / "services" / "daily_relogin" / "config.example.json").read_text(encoding="utf-8"))
+        self.assertEqual(cfg_ex["max_runtime_seconds"], 0)
+        self.assertIsNone(dr.resolve_run_deadline(None, {"max_runtime_seconds": 0}, now_mono=1000.0))
+        self.assertIsNone(dr.resolve_run_deadline(0, {"max_runtime_seconds": 3600}, now_mono=1000.0))
+        self.assertEqual(dr.resolve_run_deadline(45, {"max_runtime_seconds": 0}, now_mono=1000.0), 3700.0)
+        self.assertEqual(dr.resolve_run_deadline(None, {"max_runtime_seconds": 1800}, now_mono=1000.0), 2800.0)
+
+    def test_qq_bot_compose_and_templates_loopback_hardened(self) -> None:
+        secrets_ex = (REPO_ROOT / "config" / "secrets.example.env").read_text(encoding="utf-8")
+        self.assertIn("QQ_ONEBOT_URL=http://127.0.0.1:3000/send_group_msg", secrets_ex)
+        self.assertIn(f"QQ_TARGET_GROUP_ID={ALLOWED_GROUP_ID}", secrets_ex)
+
+        bot_dir = REPO_ROOT / "bots" / "astrbot"
+        if not bot_dir.is_dir():
+            # deploy_156.py intentionally excludes bots/ from /opt/sub2api-ops/releases bundles
+            return
+
+        compose_txt = (bot_dir / "docker-compose.yml").read_text(encoding="utf-8")
+        self.assertIn("image: local/snowluma:v2.4.2", compose_txt)
+        self.assertIn("pull_policy: never", compose_txt)
+        self.assertIn('VNC_PASSWD=${VNC_PASSWD}', compose_txt)
+        port_lines = [
+            ln.strip()
+            for ln in compose_txt.splitlines()
+            if re.match(r'^-\s*"[^"]*:\d+"$', ln.strip())
+        ]
+        self.assertEqual(
+            port_lines,
+            [
+                '- "127.0.0.1:6180:6185"',
+                '- "127.0.0.1:6199:6199"',
+                '- "127.0.0.1:6081:6081"',
+                '- "127.0.0.1:5099:5099"',
+                '- "127.0.0.1:3000:3000"',
+                '- "127.0.0.1:3001:3001"',
+            ],
+        )
+
+        cmd_cfg = json.loads((bot_dir / "cmd_config.example.json").read_text(encoding="utf-8"))
+        self.assertTrue(cmd_cfg["platform_settings"]["enable_id_white_list"])
+        self.assertEqual(cmd_cfg["platform_settings"]["id_whitelist"], [str(ALLOWED_GROUP_ID)])
+        self.assertTrue(cmd_cfg["platform_settings"]["ignore_bot_self_message"])
+        self.assertEqual(cmd_cfg["provider"][0]["model"], "gpt-6.1-terra")
+        self.assertEqual(cmd_cfg["agent"]["config"]["model"]["provider_id"], "openai-responses/gpt-6.1-terra")
+        self.assertEqual(cmd_cfg["provider_sources"][0]["key"], ["__REPLACE_WITH_SUB2API_KEY__"])
+        self.assertEqual(cmd_cfg["platform"][0]["ws_reverse_token"], "__REPLACE_WITH_ONEBOT_TOKEN__")
+
+        onebot_cfg = json.loads((bot_dir / "onebot.example.json").read_text(encoding="utf-8"))
+        ws_clients = onebot_cfg["networks"]["wsClients"]
+        self.assertEqual(ws_clients[0]["url"], "ws://astrbot:6199/ws")
+        self.assertEqual(ws_clients[0]["accessToken"], "__REPLACE_WITH_ONEBOT_TOKEN__")
+
+    def test_vip_account_watch_business_and_fenjue_transitions(self) -> None:
+        from services.error_watch import vip_account_watch as vw
+
+        cfg = {
+            "vip_watch_enabled": True,
+            "vip_watch_plan_patterns": ["business"],
+            "vip_watch_account_ids": [2041],
+            "vip_watch_name_patterns": ["焚诀"],
+            "vip_watch_siwc_enabled": True,
+            "vip_watch_error_lookback_minutes": 3,
+            "vip_watch_burst_5xx_threshold": 5,
+            "vip_watch_notify_rate_limit": True,
+            "vip_watch_notify_recovery": True,
+            "vip_watch_repeat_reminder_minutes": 0,
+        }
+        now_ts = 1798200000
+
+        def mk_acct(
+            aid: int,
+            name: str,
+            *,
+            atype: str = "oauth",
+            plan: str = "self_serve_business_prolite",
+            status: str = "active",
+            schedulable: bool = True,
+            error_message: str = "",
+            quality_degraded: bool = False,
+            latest_quality_result: dict | None = None,
+            active_group_ids: list[int] | None = None,
+            active_group_names: list[str] | None = None,
+            rl_reset: str | None = None,
+            pool_mode: bool = False,
+            recent_err_stats: dict | None = None,
+            recent_ok_cnt: int = 20,
+        ) -> dict:
+            return {
+                "id": aid,
+                "name": name,
+                "platform": "openai",
+                "type": atype,
+                "status": status,
+                "schedulable": schedulable,
+                "plan_type": plan,
+                "chatgpt_plan_type": "",
+                "pool_mode": pool_mode,
+                "error_message": error_message,
+                "temp_unschedulable_reason": "",
+                "temp_unschedulable_until": None,
+                "overload_until": None,
+                "rate_limit_reset_at": rl_reset,
+                "active_group_ids": [6, 15] if active_group_ids is None else active_group_ids,
+                "active_group_names": ["GPT X20", "全模型不降智分组"] if active_group_names is None else active_group_names,
+                "quality_degraded": quality_degraded,
+                "quality_retest_after": "2026-12-25T21:30:00+08:00" if quality_degraded else None,
+                "latest_quality_result": latest_quality_result,
+                "recent_err_stats": recent_err_stats or {"auth_err_cnt": 0, "pool_unavail_cnt": 0, "err_5xx_cnt": 0},
+                "recent_ok_cnt": recent_ok_cnt,
+            }
+
+        healthy_siwc = {
+            "reachable": True,
+            "http_status": 200,
+            "source": "admin_status",
+            "gateway_status": "ok",
+            "pool": {"total": 1, "healthy": 1, "ineligible": 0, "rate_limited": 0, "usage_limit": 0, "refresh_failed": 0, "transport_error": 0},
+            "accounts": [{"id": "dd2beaa74ec3", "label": "mi***k@ic***.com", "status": "healthy", "cooldown_remaining_ms": 0, "last_error": ""}],
+            "error": "",
+        }
+
+        # 1. Cold start seeds baseline silently even when historical dead/degraded Business accounts exist
+        t0_accounts = [
+            mk_acct(2008, "old-dead-biz", status="error", error_message="Token revoked (401)"),
+            mk_acct(2007, "old-deg-biz", quality_degraded=True, active_group_ids=[], active_group_names=[]),
+            mk_acct(2044, "69chokers_crimp@icloud.com"),
+            mk_acct(2045, "suites.sandmen-7h@icloud.com"),
+            mk_acct(2041, "焚诀", atype="apikey", plan="", pool_mode=True, active_group_ids=[15], active_group_names=["全模型不降智分组"]),
+        ]
+        alerts0, rec0, st0, changed0, seeded0 = vw.evaluate_vip_watch(cfg, t0_accounts, healthy_siwc, None, now_ts)
+        self.assertTrue(seeded0)
+        self.assertTrue(changed0)
+        self.assertEqual(alerts0, [])
+        self.assertEqual(rec0, [])
+
+        # 2. #2044 gets degraded (降智) AND #2045 hits 401 Token revoked -> both alert immediately
+        t1_accounts = [
+            t0_accounts[0],
+            t0_accounts[1],
+            mk_acct(
+                2044,
+                "69chokers_crimp@icloud.com",
+                quality_degraded=True,
+                active_group_ids=[],
+                active_group_names=[],
+                latest_quality_result={
+                    "status": "failed",
+                    "error_message": "state_degraded",
+                    "quality_action": "groups_removed",
+                    "verdict": "incorrect",
+                    "reason": "带原门票续接时上游回了新的门票（x-codex-turn-state），符合降智特征",
+                },
+            ),
+            mk_acct(
+                2045,
+                "suites.sandmen-7h@icloud.com",
+                status="error",
+                error_message="Token revoked (401): Encountered invalidated oauth token Bearer secret-tok-1234567890",
+            ),
+            t0_accounts[4],
+        ]
+        alerts1, rec1, st1, _, seeded1 = vw.evaluate_vip_watch(cfg, t1_accounts, healthy_siwc, st0, now_ts + 60)
+        self.assertFalse(seeded1)
+        self.assertEqual(rec1, [])
+        self.assertEqual([(a["account_id"], [f["tag"] for f in a["faults"]]) for a in alerts1], [
+            (2044, ["降智"]),
+            (2045, ["401失效/崩溃"]),
+        ])
+        summary1 = vw.summarize_vip_health(t1_accounts, healthy_siwc, cfg, now_ts + 60)
+        msg1 = vw.format_vip_alert_message(alerts1, summary1, "2026-12-25 20:35:00")
+        self.assertIn("[Sub2API 重点账号异常告警]", msg1)
+        self.assertIn("【Business｜降智】#2044", msg1)
+        self.assertIn("【Business｜401失效/崩溃】#2045", msg1)
+        self.assertNotIn("secret-tok-1234567890", msg1)
+        self.assertIn("Business 满血可用 0/4", msg1)
+
+        # 3. Same state on next minute does NOT spam; escalating #2044 from 降智 -> also 401 DOES alert!
+        alerts2_dup, _, st2_dup, _, _ = vw.evaluate_vip_watch(cfg, t1_accounts, healthy_siwc, st1, now_ts + 120)
+        self.assertEqual(alerts2_dup, [])
+
+        t2_escalated = list(t1_accounts)
+        t2_escalated[2] = mk_acct(
+            2044,
+            "69chokers_crimp@icloud.com",
+            status="error",
+            error_message="Token revoked (401): invalidated oauth token",
+            quality_degraded=True,
+            active_group_ids=[],
+            active_group_names=[],
+        )
+        # Also simulate #2041 焚诀 siwc-gateway slot failing refresh (401) + Sub2API seeing No available SIWC account
+        t2_escalated[4] = mk_acct(
+            2041,
+            "焚诀",
+            atype="apikey",
+            plan="",
+            pool_mode=True,
+            active_group_ids=[15],
+            active_group_names=["全模型不降智分组"],
+            recent_err_stats={"auth_err_cnt": 0, "pool_unavail_cnt": 3, "pool_unavail_sample": "503: No available SIWC account", "err_5xx_cnt": 3},
+            recent_ok_cnt=0,
+        )
+        bad_siwc = {
+            "reachable": True,
+            "http_status": 200,
+            "source": "admin_status",
+            "gateway_status": "degraded",
+            "pool": {"total": 1, "healthy": 0, "ineligible": 0, "rate_limited": 0, "usage_limit": 0, "refresh_failed": 1, "transport_error": 0},
+            "accounts": [{"id": "dd2beaa74ec3", "label": "mi***k@ic***.com", "status": "refresh_failed", "cooldown_remaining_ms": 58000, "last_error": "SIWC refresh rejected sk-secretkey1234567890"}],
+            "error": "",
+        }
+        alerts2, rec2, st2, _, _ = vw.evaluate_vip_watch(cfg, t2_escalated, bad_siwc, st2_dup, now_ts + 180)
+        self.assertEqual(rec2, [])
+        scopes_and_tags = [(a["scope"], a.get("account_id"), [f["tag"] for f in a["faults"]]) for a in alerts2]
+        self.assertEqual(scopes_and_tags, [
+            ("account", 2044, ["401失效/崩溃"]),
+            ("account", 2041, ["SIWC不可用"]),
+            ("siwc_gateway", None, ["Token 刷新失败(疑似401失效)"]),
+        ])
+        msg2 = vw.format_vip_alert_message(alerts2, vw.summarize_vip_health(t2_escalated, bad_siwc, cfg, now_ts + 180), "2026-12-25 20:37:00")
+        self.assertNotIn("sk-secretkey1234567890", msg2)
+        self.assertIn("【焚诀｜SIWC不可用】#2041", msg2)
+        self.assertIn("【焚诀/SIWC网关｜Token 刷新失败(疑似401失效)】", msg2)
+
+        # 4. Recovery notifies cleanly when #2041 and siwc-gateway return to healthy
+        t3_recovered = list(t2_escalated)
+        t3_recovered[4] = mk_acct(2041, "焚诀", atype="apikey", plan="", pool_mode=True, active_group_ids=[15], active_group_names=["全模型不降智分组"])
+        alerts3, rec3, _, _, _ = vw.evaluate_vip_watch(cfg, t3_recovered, healthy_siwc, st2, now_ts + 240)
+        self.assertEqual(alerts3, [])
+        self.assertEqual([(r["scope"], r.get("account_id"), r["cleared_tags"]) for r in rec3], [
+            ("account", 2041, ["SIWC不可用"]),
+            ("siwc_gateway", None, ["Token 刷新失败(疑似401失效)"]),
+        ])
+        rec_msg = vw.format_vip_recovery_message(rec3, vw.summarize_vip_health(t3_recovered, healthy_siwc, cfg, now_ts + 240), "2026-12-25 20:38:00")
+        self.assertIn("[Sub2API 重点账号已恢复]", rec_msg)
+        self.assertIn("#2041「焚诀」", rec_msg)
+
+    def test_relogin_paid_plan_business_and_queue_fairness_cooldown(self) -> None:
+        sys.path.insert(0, str(REPO_ROOT / "services" / "daily_relogin"))
+        import relogin_engine as re_eng
+        import daily_relogin as dr
+
+        # 1. Business / structured paid plan slugs recognized; free & unknown still blocked
+        for slug in ("plus", "pro", "team", "business", "enterprise", "edu", "self_serve_business_prolite", "self_serve_business", "chatgpt_team"):
+            self.assertTrue(re_eng.is_paid_plan(slug), slug)
+        for slug in ("", "free", "free_trial", "unknown", "guest", "free_plus"):
+            self.assertFalse(re_eng.is_paid_plan(slug), slug)
+
+        # Business -> free downgrade must be blocked by evaluate_identity_update
+        dg = re_eng.evaluate_identity_update(
+            {"chatgpt_account_id": "a1", "chatgpt_user_id": "u1", "plan_type": "self_serve_business_prolite"},
+            {"chatgpt_account_id": "a1", "chatgpt_user_id": "u1", "plan_type": "free"},
+            allow_id_change=True,
+        )
+        self.assertFalse(dg["ok"])
+        self.assertEqual(dg["code"], "plan_downgrade_blocked")
+
+        # Workspace pinning: Business/Team/Enterprise/org accounts MUST pin chatgpt_account_id
+        # even when allow_upstream_id_change=True so OpenAI selects the Work workspace instead of Personal (free)
+        self.assertEqual(
+            re_eng.resolve_expected_workspace(
+                {"plan_type": "self_serve_business_prolite", "chatgpt_account_id": "ws-biz-1"},
+                allow_upstream_id_change=True,
+            ),
+            "ws-biz-1",
+        )
+        self.assertEqual(
+            re_eng.resolve_expected_workspace(
+                {"plan_type": "team", "chatgpt_account_id": "ws-team-1"},
+                allow_upstream_id_change=True,
+            ),
+            "ws-team-1",
+        )
+        # Ordinary Plus/Pro personal accounts (even with Personal organization_id) keep unpinned
+        # when allow_upstream_id_change=True, and pin only when allow_upstream_id_change=False
+        self.assertEqual(
+            re_eng.resolve_expected_workspace(
+                {"plan_type": "plus", "organization_id": "org-personal-123", "chatgpt_account_id": "acct-plus-1"},
+                allow_upstream_id_change=True,
+            ),
+            "",
+        )
+        self.assertEqual(
+            re_eng.resolve_expected_workspace(
+                {"plan_type": "", "organization_id": "org-personal-123", "chatgpt_account_id": "ws-org-1"},
+                allow_upstream_id_change=True,
+            ),
+            "",
+        )
+        self.assertEqual(
+            re_eng.resolve_expected_workspace(
+                {"plan_type": "plus", "organization_id": "org-personal-123", "chatgpt_account_id": "acct-plus-1"},
+                allow_upstream_id_change=False,
+            ),
+            "acct-plus-1",
+        )
+
+        # 2. Preflight credential partitioning avoids wasting worker time on missing creds
+        #    while respecting DB otp_url and relogin.json mailbox fallback
+        raw_targets = [
+            {"id": 2025, "name": "no-cfg", "has_reauth_cfg": False, "has_pw": False, "has_totp": False, "has_otp_url": False, "cred_email": "nocfg@example.com"},
+            {"id": 2024, "name": "cfg-empty", "has_reauth_cfg": True, "has_pw": True, "has_totp": False, "has_otp_url": False, "reauth_login_email": "empty@example.com"},
+            {"id": 2023, "name": "cfg-mailbox-file", "has_reauth_cfg": True, "has_pw": False, "has_totp": False, "has_otp_url": False, "reauth_login_email": "mb@example.com"},
+            {"id": 2022, "name": "cfg-pw-totp", "has_reauth_cfg": True, "has_pw": True, "has_totp": True, "has_otp_url": False, "reauth_login_email": "ok@example.com"},
+            {"id": 2021, "name": "cfg-db-otp", "has_reauth_cfg": True, "has_pw": False, "has_totp": False, "has_otp_url": True, "reauth_login_email": "otp@example.com"},
+        ]
+        eligible, missing = dr.partition_missing_credentials(raw_targets, mailboxes={"mb@example.com": "https://mail.example/box"})
+        self.assertEqual([t["id"] for t in eligible], [2023, 2022, 2021])
+        self.assertEqual([m["account_id"] for m in missing], [2025, 2024])
+        self.assertTrue(all(m["code"] == "credentials_missing" and m["preflight_skipped_worker"] for m in missing))
+
+        # 3. Cold-start seed from latest-summary.json places sticky/mailbox blockers on cooldown immediately
+        now_ts = dr._parse_ts("2026-12-26 11:00:00 CST")
+        hist_summary = {
+            "run_id": "20261226-100000",
+            "run_at_cst": "2026-12-26 10:00:00 CST",
+            "dry_run": False,
+            "failed_groups": [
+                {"code": "portal_credentials_invalid", "stage": "mailbox_lookup", "accounts": [{"account_id": 1889}]},
+                {"code": "existing_identity_conflict", "stage": "preflight", "accounts": [{"account_id": 1776}]},
+                {"code": "mailbox", "stage": "email_otp_resent", "accounts": [{"account_id": 1510}]},
+                {"code": "credentials_missing", "stage": "preflight", "accounts": [{"account_id": 2025}]},
+                {"code": "route_retest_failed", "stage": "login_verified", "accounts": [{"account_id": 1273}]},
+            ],
+        }
+        seeded = dr.seed_queue_state_from_summary(hist_summary, sticky_cooldown_hours=24, mailbox_cooldown_hours=12)
+        self.assertNotIn("2025", seeded["accounts"])
+        self.assertGreater(seeded["accounts"]["1889"]["cooldown_until_ts"], now_ts)
+        self.assertGreater(seeded["accounts"]["1776"]["cooldown_until_ts"], now_ts)
+        self.assertGreater(seeded["accounts"]["1510"]["cooldown_until_ts"], now_ts)
+        self.assertEqual(seeded["accounts"]["1273"]["cooldown_until_ts"], 0.0)
+
+        # 4. Fair ordering & config-update cooldown bypass:
+        #    - #1889 (cooldown) skipped
+        #    - #1776 (reauth_updated_at AFTER last_attempt_ts) breaks cooldown -> prioritized in bucket 0!
+        #    - #1510 (mailbox cooldown) skipped
+        #    - #1200 (never attempted / deferred) prioritized ahead of #1273 (recent transient failure)
+        #    - #1100 (deferred) also ahead of #1273
+        plan_targets = [
+            {"id": 1889, "name": "pci", "reauth_updated_at": "2026-12-20T00:00:00Z"},
+            {"id": 1776, "name": "fixed-conflict", "reauth_updated_at": "2026-12-26T02:30:00Z"},  # 10:30 CST > 10:00 CST
+            {"id": 1510, "name": "slow-mb", "reauth_updated_at": "2026-12-20T00:00:00Z"},
+            {"id": 1273, "name": "transient-fail", "reauth_updated_at": "2026-12-20T00:00:00Z"},
+            {"id": 1200, "name": "fresh-1200", "reauth_updated_at": "2026-12-20T00:00:00Z"},
+            {"id": 1100, "name": "fresh-1100", "reauth_updated_at": "2026-12-20T00:00:00Z"},
+        ]
+        ordered, skipped = dr.plan_relogin_queue(plan_targets, seeded, now_ts=now_ts, ignore_cooldown=False)
+        self.assertEqual([t["id"] for t in ordered], [1776, 1200, 1100, 1273])
+        self.assertEqual(sorted(s["account_id"] for s in skipped), [1510, 1889])
+        self.assertTrue(all(s["code"] == "failure_cooldown" for s in skipped))
+
+        # ignore_cooldown=True runs skipped blockers at the back of the queue (bucket 2)
+        ordered_force, skipped_force = dr.plan_relogin_queue(plan_targets, seeded, now_ts=now_ts, ignore_cooldown=True)
+        self.assertEqual(skipped_force, [])
+        self.assertEqual([t["id"] for t in ordered_force][:4], [1776, 1200, 1100, 1273])
+        self.assertEqual(set(t["id"] for t in ordered_force[4:]), {1889, 1510})
+
+        # 5. State updates after run: succeeded/moved_banned cleared, transient streak>=3 cools down, deferred stays priority 0
+        st_after = dr.update_queue_state_after_run(
+            seeded,
+            [
+                {"account_id": 1776, "status": "succeeded"},
+                {"account_id": 1200, "status": "moved_banned"},
+                {"account_id": 1100, "status": "deferred_timeout"},
+                {"account_id": 1273, "status": "failed", "code": "route_retest_failed", "stage": "login_verified"},
+                {"account_id": 1889, "status": "skipped", "code": "failure_cooldown"},
+            ],
+            now_ts=now_ts + 600,
+            sticky_cooldown_hours=24,
+            mailbox_cooldown_hours=12,
+            transient_repeat_cooldown_hours=4,
+            active_error_ids={1100, 1273, 1889, 1510},
+        )
+        self.assertNotIn("1776", st_after["accounts"])
+        self.assertNotIn("1200", st_after["accounts"])
+        self.assertNotIn("1100", st_after["accounts"])
+        self.assertEqual(st_after["accounts"]["1273"]["fail_streak"], 2)
+        self.assertEqual(st_after["accounts"]["1273"]["cooldown_until_ts"], 0.0)
+        # 3rd consecutive transient failure triggers 4h short cooldown
+        st_after2 = dr.update_queue_state_after_run(
+            st_after,
+            [{"account_id": 1273, "status": "failed", "code": "route_retest_failed", "stage": "login_verified"}],
+            now_ts=now_ts + 1200,
+            transient_repeat_cooldown_hours=4,
+        )
+        self.assertEqual(st_after2["accounts"]["1273"]["fail_streak"], 3)
+        self.assertEqual(st_after2["accounts"]["1273"]["cooldown_until_ts"], now_ts + 1200 + 4 * 3600)
+
+        # 6. Summary & fallback report reflect skipped_cooldown & preflight_missing_credentials cleanly
+        summary = dr.build_summary(
+            run_id="20261226-110000",
+            run_at_cst="2026-12-26 11:00:00 CST",
+            dry_run=False,
+            targets=raw_targets,
+            outcomes=missing + skipped + [{"account_id": 1200, "name": "fresh-1200", "status": "succeeded"}],
+        )
+        self.assertEqual(summary["counts"]["skipped_cooldown"], 2)
+        self.assertEqual(summary["counts"]["preflight_missing_credentials"], 2)
+        rep = dr.format_fallback_report(summary)
+        self.assertIn("失败冷却暂跳过: 2 个", rep)
+
+        # 7. relogin_engine must use fast per-account read-only DB lookup instead of full-list GET OPS/accounts
+        eng_src = (REPO_ROOT / "services" / "daily_relogin" / "relogin_engine.py").read_text(encoding="utf-8")
+        self.assertNotIn('c.request("GET", b.OPS + "/accounts")', eng_src)
+        self.assertIn("openai_oauth_reauth_tasks", eng_src)
+        self.assertIn("account_token_guard_v2_accounts", eng_src)
+
+    def test_business_vip_401_auto_relogin_queue_guards_and_formatting(self) -> None:
+        import inspect
+        from common import vip_relogin_queue as vq
+        from services.error_watch import vip_account_watch as vw
+        sys.path.insert(0, str(REPO_ROOT / "services" / "error_watch"))
+        import error_watch as ew
+        sys.path.insert(0, str(REPO_ROOT / "services" / "daily_relogin"))
+        import daily_relogin as dr
+        import relogin_engine as re_eng
+
+        cfg = {
+            "vip_watch_plan_patterns": ["business"],
+            "vip_watch_account_ids": [2041],
+            "vip_watch_name_patterns": ["焚诀"],
+            "vip_watch_auto_relogin_enabled": True,
+            "vip_watch_auto_relogin_cooldown_minutes": 30,
+            "vip_watch_auto_relogin_max_attempts_per_24h": 4,
+        }
+        now_ts = 1798261500
+
+        def mk_biz(aid: int, *, status: str = "error", err: str = "Token revoked (401): invalidated oauth token",
+                   plan: str = "self_serve_business_prolite", atype: str = "oauth", pool: bool = False,
+                   has_cfg: bool = True, has_pw: bool = True, has_totp: bool = True, has_otp: bool = False,
+                   email: str = "biz@icloud.com", reauth_upd: str | None = None, name: str | None = None) -> dict:
+            return {
+                "id": aid,
+                "name": name or email,
+                "platform": "openai",
+                "type": atype,
+                "status": status,
+                "schedulable": True,
+                "plan_type": plan,
+                "chatgpt_plan_type": "",
+                "email": email,
+                "pool_mode": pool,
+                "has_reauth_cfg": has_cfg,
+                "reauth_login_email": email if has_cfg else "",
+                "reauth_updated_at": reauth_upd,
+                "has_pw": has_pw,
+                "has_totp": has_totp,
+                "has_otp_url": has_otp,
+                "error_message": err,
+                "active_group_ids": [6, 15],
+                "active_group_names": ["GPT X20", "全模型不降智分组"],
+            }
+
+        # 1. Strict candidate eligibility: Business OAuth 401 with local creds ONLY
+        self.assertEqual(vw.is_business_401_relogin_candidate(mk_biz(2048), cfg), (True, "eligible"))
+        self.assertEqual(vw.is_business_401_relogin_candidate(mk_biz(2047, has_pw=False, has_totp=False, has_otp=True), cfg), (True, "eligible"))
+        self.assertEqual(
+            vw.is_business_401_relogin_candidate(
+                mk_biz(2046, has_pw=False, has_totp=False, email="mb@icloud.com"),
+                cfg,
+                mailbox_emails={"mb@icloud.com"},
+            ),
+            (True, "eligible"),
+        )
+        self.assertEqual(vw.is_business_401_relogin_candidate(mk_biz(2025, has_cfg=False, has_pw=False, has_totp=False), cfg), (False, "credentials_missing"))
+        self.assertEqual(vw.is_business_401_relogin_candidate(mk_biz(2048, err="403 account_deactivated"), cfg), (False, "confirmed_ban"))
+        self.assertEqual(vw.is_business_401_relogin_candidate(mk_biz(2048, status="active", err=""), cfg), (False, "not_error"))
+        self.assertEqual(vw.is_business_401_relogin_candidate(mk_biz(1200, plan="plus"), cfg), (False, "not_business"))
+        self.assertEqual(vw.is_business_401_relogin_candidate(mk_biz(2041, name="焚诀", plan="", atype="apikey", pool=True), cfg), (False, "not_business"))
+
+        # 2. Planning enforces 30m cooldown, 24h cap, relogin_queue_state cooldown (bypassing stale unknown_plan), and pending dedup
+        accounts = [
+            mk_biz(2048, email="a2048@icloud.com"),
+            mk_biz(2047, email="a2047@icloud.com"),
+            mk_biz(2046, email="a2046@icloud.com"),
+            mk_biz(2025, has_cfg=False, has_pw=False, has_totp=False, email="a2025@icloud.com"),
+        ]
+        relogin_qstate = {
+            "accounts": {
+                # Stale pre-fix unknown_plan must NOT block Business #2048
+                "2048": {"last_attempt_ts": now_ts - 3600, "last_code": "unknown_plan", "cooldown_until_ts": now_ts + 72000},
+                # Active portal_credentials_invalid MUST block #2047
+                "2047": {"last_attempt_ts": now_ts - 3600, "last_code": "portal_credentials_invalid", "cooldown_until_ts": now_ts + 72000},
+            }
+        }
+        due1, auto1, skip1 = vw.plan_vip_auto_relogin(
+            cfg,
+            accounts,
+            prev_vip_state={},
+            now_ts=now_ts,
+            relogin_queue_state=relogin_qstate,
+            pending_queue_ids={2046},
+        )
+        self.assertEqual([d["account_id"] for d in due1], [2048])
+        skip_map = {s["account_id"]: s["reason"] for s in skip1}
+        self.assertEqual(skip_map[2047], "relogin_cooldown:portal_credentials_invalid")
+        self.assertEqual(skip_map[2046], "already_queued")
+        self.assertEqual(skip_map[2025], "credentials_missing")
+
+        # Next minute: #2048 is blocked by 30-min trigger cooldown
+        due2, auto2, skip2 = vw.plan_vip_auto_relogin(
+            cfg,
+            [mk_biz(2048)],
+            prev_vip_state={"auto_relogin": auto1},
+            now_ts=now_ts + 60,
+        )
+        self.assertEqual(due2, [])
+        self.assertEqual(skip2[0]["reason"], "trigger_cooldown")
+
+        # After 4 attempts within 24h: 5th attempt hits daily_cap_reached even after 30m cooldown
+        capped_state = {"auto_relogin": {"2048": {"last_trigger_ts": now_ts - 3600, "trigger_timestamps_24h": [now_ts - 14400, now_ts - 10800, now_ts - 7200, now_ts - 3600]}}}
+        due_cap, _, skip_cap = vw.plan_vip_auto_relogin(cfg, [mk_biz(2048)], prev_vip_state=capped_state, now_ts=now_ts)
+        self.assertEqual(due_cap, [])
+        self.assertEqual(skip_cap[0]["reason"], "daily_cap_reached")
+
+        # 3. Cross-process priority queue FIFO enqueue / list / pop(exclude_ids) / remove
+        with tempfile.TemporaryDirectory() as td:
+            qpath = Path(td) / "vip-priority-queue.json"
+            added = vq.enqueue_vip_relogin([
+                {"account_id": 2048, "name": "a2048", "reason": "business_401"},
+                {"account_id": 2047, "name": "a2047", "reason": "business_401"},
+            ], queue_path=qpath, now_ts=1000.0)
+            self.assertEqual(added, [2048, 2047])
+            self.assertEqual([x["account_id"] for x in vq.list_vip_relogin_items(queue_path=qpath)], [2047, 2048])
+            popped = vq.pop_vip_relogin_items(queue_path=qpath, max_items=1, exclude_ids={2047})
+            self.assertEqual([x["account_id"] for x in popped], [2048])
+            self.assertEqual([x["account_id"] for x in vq.list_vip_relogin_items(queue_path=qpath)], [2047])
+            self.assertEqual(vq.remove_vip_relogin_ids([2047], queue_path=qpath), 1)
+            self.assertEqual(vq.list_vip_relogin_items(queue_path=qpath), [])
+
+        # 4. Alert note + result formatting + systemd unit & engine preemption signature
+        sample_alerts = [{
+            "scope": "account",
+            "category": "Business",
+            "account_id": 2048,
+            "name": "a2048@icloud.com",
+            "schedulable": True,
+            "active_group_names": ["GPT X20"],
+            "faults": [{"fault_kind": "error", "tag": "401失效/崩溃", "detail": "Token revoked (401)"}],
+        }]
+        note_started = ew._build_vip_auto_relogin_note(sample_alerts, due1, skip1, "started")
+        self.assertIn("已立即触发 Business 401 自动补登（#2048）", note_started)
+        note_preempt = ew._build_vip_auto_relogin_note(sample_alerts, due1, skip1, "preempt_queued")
+        self.assertIn("优先插队队列", note_preempt)
+
+        res_msg = dr.format_vip_relogin_result_message(
+            [
+                {"account_id": 2048, "name": "a2048@icloud.com", "status": "succeeded", "plan_type": "self_serve_business_prolite", "proxy_id": 220, "old_proxy_id": 220, "proxy_name": "US-LA", "exit_ip": "1.2.3.4", "latency_ms": 145.2},
+                {"account_id": 2047, "name": "a2047@icloud.com", "status": "moved_banned", "raw_code": "account_deactivated", "target_group_name": "已封号"},
+            ],
+            preempted=True,
+            ts_cst="2026-12-26 13:15:00 CST",
+        )
+        self.assertIn("[Sub2API Business 401 优先插队补登结果]", res_msg)
+        self.assertIn("#2048", res_msg)
+        self.assertIn("沿用代理 #220", res_msg)
+        self.assertIn("确认封禁(account_deactivated)", res_msg)
+
+        sig = inspect.signature(re_eng.run_relogin_batch)
+        self.assertIn("vip_pop_fn", sig.parameters)
+        self.assertIn("on_vip_result_fn", sig.parameters)
+
+        vip_svc = (REPO_ROOT / "systemd" / "sub2api-vip-relogin.service").read_text(encoding="utf-8")
+        self.assertIn("--vip-queue-only", vip_svc)
+        self.assertIn("TimeoutStartSec=900", vip_svc)
 
 
 if __name__ == "__main__":

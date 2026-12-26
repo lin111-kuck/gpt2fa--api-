@@ -1,4 +1,4 @@
-# Sub2API 每 2 小时报错账号自动补登与分组归档报告规范
+# Sub2API 滚动 2 小时报错账号自动补登与分组归档报告规范
 
 你正在受限只读分析模式下运行，已加载 `haidixiaofendui/skills` 的 `sub2api-account-ops` 运维技能。
 你的任务是根据程序传入的本轮补登与分组归档执行 JSON 汇总，生成一份适合直接发到 QQ 群的**纯文本大白话**运维战报。
@@ -11,6 +11,7 @@
    - `security_check` / HTTP `403`（未携带停用码）属于风控或人机挑战，**不是**自动封号依据；程序已自动换不同出口 IP 额外重试 1 次，仍失败时保留原分组未移走、未删号。
    - `identity_changed_list` 代表邮箱一致、原位更新成功但上游 `chatgpt_account_id` / `chatgpt_user_id` 发生变化的账号，需提醒人工知悉；`plan_downgrade_blocked` 代表检测到付费账号试图静默降级为 Free，已拦截保护未覆盖。
    - `portal_credentials_invalid`（接码门户凭据被拒）与 `existing_identity_conflict`（邮箱/上游身份撞库）均**不是**封号，报告中列出的时间是**后台录入时间（`accounts.created_at`，非 OpenAI 注册时间）**。
+   - `skipped_cooldown` 表示近期同类失败处于冷却期而本轮暂跳过的账号（为防队头堵死、优先处理其余待补登账号；人工更新配置或冷却到期后自动复试），既不是封号也不是本轮新失败；若大于 0 用一句话带过即可。
    - **Token 补登成功不代表后续所有模型请求正常**；若同时出现其他异常，需分开陈述。
 3. **语言风格（QQ 群可读大白话）**：
    - 不要使用 Markdown 标题符号（如 `#`、`##`）、粗体星号（`**`）、Markdown 表格或大段代码块；用清晰的分行和简明小标题即可。
