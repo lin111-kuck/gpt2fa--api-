@@ -43,6 +43,10 @@ def diagnostic(raw, returncode):
         item={k:value[k] for k in ('stage','result')}
         if type(value.get('http_status')) is int and 100<=value['http_status']<=599:
             item['http_status']=value['http_status']
+        if value.get('page_kind') in {'callback','other_origin','consent','email_verification','phone_verification','mfa','password','login','other'}:
+            item['page_kind']=value['page_kind']
+        for field in ('native_form','submit_control'):
+            if type(value.get(field)) is bool:item[field]=value[field]
         events.append(item)
     code='siwc_protocol_requires_review' if returncode else 'password_flow_completed'
     for pattern,category in [
@@ -61,6 +65,8 @@ def diagnostic(raw, returncode):
         if returncode and re.search(pattern,raw,re.I):
             code=category
             break
+    if code=='browser_interaction_required' and any(x.get('page_kind')=='consent' and x['stage']=='continue' for x in events):
+        code='official_consent_required'
     return {'returncode':returncode,'reason':code,'events':events[:100]}
 
 

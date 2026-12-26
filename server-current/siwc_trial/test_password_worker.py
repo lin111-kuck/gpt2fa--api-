@@ -24,6 +24,11 @@ class DiagnosticTests(unittest.TestCase):
     def test_completed_password_flow_is_not_reported_as_failure(self):
         self.assertEqual(diagnostic('',0)['reason'],'password_flow_completed')
 
+    def test_final_consent_is_distinct_from_security_check(self):
+        value=diagnostic('[SIWC_DIAG]{"stage":"continue","result":"succeeded","page_kind":"consent","native_form":true,"submit_control":true,"html":"secret"}\nSIWC_INTERACTION_REQUIRED',1)
+        self.assertEqual(value['reason'],'official_consent_required')
+        self.assertNotIn('secret',str(value))
+
 
 if __name__=='__main__':
     unittest.main()

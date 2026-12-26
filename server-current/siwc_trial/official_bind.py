@@ -151,13 +151,13 @@ def callback_provider(rec, root, atomic, wait_seconds=0, password_flow=None):
             except Handoff as exc:
                 info.update(reason=exc.code, password_flow_attempted=True)
                 atomic(root/'authorize-diagnostic.json', info)
-                if exc.code not in ('browser_interaction_required', 'siwc_protocol_requires_review'):
+                if exc.code not in ('browser_interaction_required', 'official_consent_required', 'siwc_protocol_requires_review'):
                     raise
         if not wait_seconds:
             raise Handoff(info['reason'])
         if info['reason'] not in ('official_authorize_browser_verification_required',
                                   'official_browser_authorization_required',
-                                  'browser_interaction_required', 'siwc_protocol_requires_review'):
+                                  'browser_interaction_required', 'official_consent_required','siwc_protocol_requires_review'):
             raise Handoff(info['reason'])
         callback_file = root/'browser-callback.json'
         if callback_file.exists() or callback_file.is_symlink():

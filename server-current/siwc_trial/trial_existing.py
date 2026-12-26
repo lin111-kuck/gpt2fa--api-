@@ -14,7 +14,7 @@ from official_bind import (Handoff, callback_provider, candidate_from_saved,
                            run_signer, safe_to_restore)
 
 CODE=Path(__file__).resolve().parent
-ROOT=Path('/var/lib/sub2api-siwc-pilot-trials/corm-1833-v5')
+ROOT=Path('/var/lib/sub2api-siwc-pilot-trials/corm-1833-v6')
 FIXED=Path('/var/lib/sub2api-siwc-pilot')
 AID=1833
 EMAIL='corm-east.3f@icloud.com'
@@ -144,7 +144,7 @@ def run(wait_browser, password_login=False):
     pilot.atomic(ROOT/'settings.json',json.loads((FIXED/'settings.json').read_text()))
     work=authorize.work(rec)
     result={'account_id':AID,'email':EMAIL,'proxy_id':rec['proxy_id'],
-            'implementation':'isolated-official-bind-v5','phase':'preflight',
+            'implementation':'isolated-official-bind-v6','phase':'preflight',
             'used_existing_codex_credential':True,'ordinary_oauth_login_attempts':0,
             'password_submitted':False,'totp_submitted':False,
             'siwc_grant_acquired':False,'gateway_imported':False,
