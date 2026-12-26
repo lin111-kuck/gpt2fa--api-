@@ -7,16 +7,43 @@ import crypto from 'node:crypto';
 import {spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 
+async function privateJson(file,value) {
+  const temporary=file+'.'+crypto.randomUUID()+'.tmp';
+  await fs.writeFile(temporary,JSON.stringify(value),{mode:0o600,flag:'wx'});
+  await fs.rename(temporary,file);
+}
+
 async function submitConsent(client, page) {
-  const parsed = spawnSync(process.env.TOSUB2_PYTHON,
-    [fileURLToPath(new URL('./consent_form.py', import.meta.url))],
-    {input:JSON.stringify({page_url:page.finalUrl,html:page?.last?.text}),
-     encoding:'utf8',timeout:10000,maxBuffer:2*1024*1024});
-  let form;
-  try { form=JSON.parse(parsed.stdout); } catch { throw new Error('SIWC_CONSENT_PARSE_FAILED'); }
-  if (parsed.status !== 0 || form.error) throw new Error(form.error || 'SIWC_CONSENT_PARSE_FAILED');
+  function parse() {
+    const parsed = spawnSync(process.env.TOSUB2_PYTHON,
+      [fileURLToPath(new URL('./consent_form.py', import.meta.url))],
+      {input:JSON.stringify({page_url:page.finalUrl,html:page?.last?.text}),
+       encoding:'utf8',timeout:10000,maxBuffer:2*1024*1024});
+    try { return JSON.parse(parsed.stdout); } catch { throw new Error('SIWC_CONSENT_PARSE_FAILED'); }
+  }
+  let form=parse();
+  if (form.error && process.env.OPENAI_SIWC_CONSENT_REVIEW) {
+    const runtime=path.dirname(fileURLToPath(import.meta.url));
+    const signal=path.join(runtime,'consent-resume.json');
+    const deadline=Date.now()+300000;
+    while (form.error && Date.now()<deadline) {
+      await privateJson(process.env.OPENAI_SIWC_CONSENT_REVIEW,
+        {code:form.error,form_shape:form.form_shape,runtime_dir:runtime});
+      let reparse=false;
+      while(Date.now()<deadline && !reparse) {
+        try {
+          const value=JSON.parse(await fs.readFile(signal,'utf8'));await fs.unlink(signal);
+          if(value.reparse===true)reparse=true;
+          else throw new Error('SIWC_CONSENT_REVIEW_STOPPED');
+        } catch(error) { if(error?.code!=='ENOENT')throw error; }
+        if(!reparse)await new Promise(resolve=>setTimeout(resolve,300));
+      }
+      if(reparse)form=parse();
+    }
+  }
+  if (form.error) throw new Error(form.error);
   const result = await client.request('POST',form.action,
-    {form:form.fields,referer:page.finalUrl,origin:'https://auth.openai.com',accept:'text/html,application/xhtml+xml'});
+    {form:form.fields,navigation:true,referer:page.finalUrl,origin:'https://auth.openai.com',accept:'text/html,application/xhtml+xml'});
   if (result.res.status >= 400) {
     const error=new Error('SIWC_CONSENT_HTTP_ERROR');error.status=result.res.status;throw error;
   }
@@ -34,8 +61,8 @@ async function submitConsent(client, page) {
 async function emailCode() {
   const directory = process.env.OPENAI_SIWC_OTP_IPC;
   if (!directory) throw new Error('SIWC_MAILBOX_REQUIRED');
-  await fs.writeFile(path.join(directory, 'email-request.json'),
-    JSON.stringify({stage:'email', issued_after:Date.now()/1000}), {mode:0o600, flag:'wx'});
+  await privateJson(path.join(directory, 'email-request.json'),
+    {stage:'email', issued_after:Date.now()/1000});
   const file = path.join(directory, 'email-code.json');
   const deadline = Date.now()+130000;
   while (Date.now()<deadline) {

@@ -29,6 +29,10 @@ class DiagnosticTests(unittest.TestCase):
         self.assertEqual(value['reason'],'official_consent_required')
         self.assertNotIn('secret',str(value))
 
+    def test_consent_server_error_is_distinct_from_local_failure(self):
+        value=diagnostic('[SIWC_DIAG]{"stage":"consent","result":"failed","http_status":500}\nSIWC_CONSENT_HTTP_ERROR',1)
+        self.assertEqual(value['reason'],'official_consent_upstream_error')
+
 
 if __name__=='__main__':
     unittest.main()

@@ -1,5 +1,5 @@
 import unittest
-from consent_form import ConsentFormError, consent_form
+from consent_form import ConsentFormError, consent_form, form_summary
 
 PAGE='https://auth.openai.com/sign-in-with-chatgpt/example/consent'
 FORM='''<form method="post"><input type="hidden" name="csrf" value="private&amp;value">
@@ -36,6 +36,27 @@ class ConsentTests(unittest.TestCase):
 
     def test_non_official_page_is_rejected(self):
         with self.assertRaises(ConsentFormError):consent_form('https://auth.openai.com.evil.test/consent',FORM)
+
+    def test_review_contains_structure_without_csrf_or_query_values(self):
+        summary=form_summary(PAGE+'?state=private-query',FORM)
+        self.assertNotIn('private',str(summary))
+        self.assertEqual(summary['forms'][0]['field_names'],['csrf'])
+        self.assertEqual(summary['forms'][0]['buttons'][1]['label'],'Continue')
+
+    def test_explicit_external_submitter_uses_its_unique_form(self):
+        html='<form id="consent" method="post"><input type="hidden" name="csrf" value="safe"></form><button type="submit" form="consent" name="intent" value="approve">Continue</button>'
+        self.assertEqual(consent_form(PAGE,html)['fields'],[['csrf','safe'],['intent','approve']])
+
+    def test_submitter_before_form_and_disabled_fieldset(self):
+        html='<button form="consent" name="intent" value="approve">Continue</button><form id="consent" method="post"><fieldset><input type="hidden" name="csrf" value="safe"></fieldset></form>'
+        self.assertEqual(consent_form(PAGE,html)['fields'],[['csrf','safe'],['intent','approve']])
+        with self.assertRaises(ConsentFormError):consent_form(PAGE,html.replace('<fieldset>','<fieldset disabled>'))
+
+    def test_official_agent_registration_preserves_default_name(self):
+        html='<form id="consent" method="post"><fieldset><input type="hidden" name="auth_session_id" value="private-session"><input type="text" name="agent_name" value="Example client"></fieldset></form><button form="consent" name="pending_agent_registration_decision" value="approve_registration">继续</button><button form="consent" name="pending_agent_registration_decision" value="deny" formnovalidate>取消</button>'
+        self.assertEqual(consent_form(PAGE,html)['fields'],[['auth_session_id','private-session'],['agent_name','Example client'],['pending_agent_registration_decision','approve_registration']])
+        with self.assertRaises(ConsentFormError):consent_form(PAGE,html.replace('value="Example client"','value=""'))
+        with self.assertRaises(ConsentFormError):consent_form(PAGE,html.replace('value="approve_registration"','value="approve_registration" aria-disabled="true"'))
 
 
 if __name__=='__main__':unittest.main()

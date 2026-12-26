@@ -9,12 +9,13 @@ import os
 from pathlib import Path
 import sys
 import time
+import traceback
 
 from official_bind import (Handoff, callback_provider, candidate_from_saved,
                            run_signer, safe_to_restore)
 
 CODE=Path(__file__).resolve().parent
-ROOT=Path('/var/lib/sub2api-siwc-pilot-trials/corm-1833-v8')
+ROOT=Path('/var/lib/sub2api-siwc-pilot-trials/corm-1833-v12')
 FIXED=Path('/var/lib/sub2api-siwc-pilot')
 AID=1833
 EMAIL='corm-east.3f@icloud.com'
@@ -144,7 +145,7 @@ def run(wait_browser, password_login=False):
     pilot.atomic(ROOT/'settings.json',json.loads((FIXED/'settings.json').read_text()))
     work=authorize.work(rec)
     result={'account_id':AID,'email':EMAIL,'proxy_id':rec['proxy_id'],
-            'implementation':'isolated-official-bind-v8','phase':'preflight',
+            'implementation':'isolated-official-bind-v12','phase':'preflight',
             'used_existing_codex_credential':True,'ordinary_oauth_login_attempts':0,
             'password_submitted':False,'totp_submitted':False,
             'siwc_grant_acquired':False,'gateway_imported':False,
@@ -202,6 +203,7 @@ def run(wait_browser, password_login=False):
         archive=work/'archive';archive.mkdir(mode=0o700,exist_ok=True)
         os.rename(mixed,archive/'cpa-mixed.json')
         result['phase']='verifying'
+        pilot.atomic(ROOT/'progress.json',result)
         verification=authorize.verify(rec)
         pilot.atomic(ROOT/'verification.json',verification)
         if not verification['passed']:
@@ -209,12 +211,15 @@ def run(wait_browser, password_login=False):
         if not pilot.isolation_ok(pilot.observe([AID])[AID],rec):
             raise Handoff('pre_import_isolation_changed')
         result['phase']='import_pending'
+        pilot.atomic(ROOT/'progress.json',result)
         authorize.promote(rec)
         result.update(phase='siwc_active',reason='six_of_six_and_gateway_handoff_verified',gateway_imported=True)
     except (Handoff,authorize.Handoff) as exc:
         result.update(reason=exc.code,stopped_at=result['phase'],phase='blocked')
     except Exception as exc:
         result.update(reason='isolated_trial_'+type(exc).__name__,stopped_at=result['phase'],phase='failed_review')
+        result['error_location']=[{'file':Path(f.filename).name,'function':f.name,'line':f.lineno}
+                                  for f in traceback.extract_tb(exc.__traceback__)[-8:]]
     finally:
         if not result['gateway_imported'] and isolation_started:
             mixed=work/'cpa-auth/candidate.json'
@@ -238,6 +243,7 @@ def run(wait_browser, password_login=False):
         if password_diagnostic.exists():
             result['password_diagnostic']=json.loads(password_diagnostic.read_text())
         pilot.atomic(ROOT/'result.json',result)
+        pilot.atomic(ROOT/'progress.json',result)
         print(json.dumps(result),flush=True)
 
 

@@ -24,6 +24,14 @@ def prepare_password_runtime(authorize, directory):
     # checked by initial_probe. Configure it without probing an unrelated
     # auth homepage or allowing the transport to rotate a proxy session.
     source=source.replace(probe,'await transport.configure(proxyTemplate, { force: true });')
+    native_headers={
+        'headers.set("sec-fetch-mode", "cors");':'headers.set("sec-fetch-mode", options.navigation ? "navigate" : "cors");',
+        'headers.set("sec-fetch-dest", "empty");':'headers.set("sec-fetch-dest", options.navigation ? "document" : "empty");\n      if (options.navigation) headers.set("sec-fetch-user", "?1");',
+        'headers.set("priority", "u=1, i");':'headers.set("priority", options.navigation ? "u=0, i" : "u=1, i");',
+    }
+    for old,new in native_headers.items():
+        if source.count(old)!=1:raise Handoff('unsupported_native_navigation_headers')
+        source=source.replace(old,new)
     script.write_text(source)
     flow=script.parent/'openai_siwc_password_flow.mjs'
     flow.rename(flow.with_name('openai_siwc_password_flow_base.mjs'))
@@ -74,7 +82,12 @@ def diagnostic(raw, returncode):
             break
     if code=='browser_interaction_required' and any(x.get('page_kind')=='consent' and x['stage']=='continue' for x in events):
         code='official_consent_required'
-    return {'returncode':returncode,'reason':code,'events':events[:100]}
+    if any(x.get('stage')=='consent' and 500<=x.get('http_status',0)<=599 for x in events):
+        code='official_consent_upstream_error'
+    value={'returncode':returncode,'reason':code,'events':events[:100]}
+    consent_error=re.search(r'\bSIWC_CONSENT_[A-Z_]{1,80}\b',raw)
+    if consent_error:value['consent_error']=consent_error.group()
+    return value
 
 
 def run_worker(args, directory, env, mailbox, atomic):
@@ -143,6 +156,7 @@ def password_callback(authorize, rec, entry, proxy, auth_url, transport_python):
                    CHATGPT_PROXY_URL=proxy,CHATGPT_PROXY_MAX_ATTEMPTS='1',
                    TOSUB2_PYTHON=str(python),NODE_EXECUTABLE=authorize.NODE,
                    OPENAI_SIWC_OTP_IPC=str(directory) if mailbox else '')
+        env['OPENAI_SIWC_CONSENT_REVIEW']=str(root/'consent-review.json')
         try:
             returncode,raw=run_worker([authorize.NODE,str(script),'--email',entry.email,'--output-mode','sub2api',
                               '--sub2api-out',str(out),'--sub2api-name','siwc-isolated-trial'],
