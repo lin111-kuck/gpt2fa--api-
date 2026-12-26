@@ -11,7 +11,7 @@ import time
 
 from official_bind import Handoff, validate_callback
 
-STAGES={'navigate','username','password','totp','workspace','continue','siwc_login','email'}
+STAGES={'navigate','username','password','totp','workspace','continue','siwc_login','email','consent'}
 
 
 def prepare_password_runtime(authorize, directory):
@@ -28,6 +28,7 @@ def prepare_password_runtime(authorize, directory):
     flow=script.parent/'openai_siwc_password_flow.mjs'
     flow.rename(flow.with_name('openai_siwc_password_flow_base.mjs'))
     shutil.copyfile(Path(__file__).with_name('password_observer.mjs'),flow)
+    shutil.copyfile(Path(__file__).with_name('consent_form.py'),script.parent/'consent_form.py')
     return script
 
 
@@ -60,6 +61,7 @@ def diagnostic(raw, returncode):
         (r'SIWC_MAILBOX_REQUIRED','mailbox_required'),
         (r'SIWC_EMAIL_OTP_TIMEOUT','mailbox_new_code_timeout'),
         (r'wrong_email_otp_code|SIWC_EMAIL_OTP_INVALID','email_otp_rejected'),
+        (r'SIWC_CONSENT_FORM_AMBIGUOUS|SIWC_CONSENT_.*(?:UNSUPPORTED|INVALID|PARSE_FAILED|ATTRIBUTE|NESTED_FORM|EXTERNAL_CONTROL)', 'official_consent_form_requires_review'),
         (r'\b403\b|Forbidden|Cloudflare|PROXY_RISK_CONTROL','siwc_official_security_verification_required'),
         (r'\b429\b|Too Many Requests','siwc_official_rate_limited'),
         (r'SIWC_INTERACTION_REQUIRED','browser_interaction_required'),

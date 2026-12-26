@@ -4,6 +4,32 @@ import {loginSIWCPassword as baseLogin} from './openai_siwc_password_flow_base.m
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import {spawnSync} from 'node:child_process';
+import {fileURLToPath} from 'node:url';
+
+async function submitConsent(client, page) {
+  const parsed = spawnSync(process.env.TOSUB2_PYTHON,
+    [fileURLToPath(new URL('./consent_form.py', import.meta.url))],
+    {input:JSON.stringify({page_url:page.finalUrl,html:page?.last?.text}),
+     encoding:'utf8',timeout:10000,maxBuffer:2*1024*1024});
+  let form;
+  try { form=JSON.parse(parsed.stdout); } catch { throw new Error('SIWC_CONSENT_PARSE_FAILED'); }
+  if (parsed.status !== 0 || form.error) throw new Error(form.error || 'SIWC_CONSENT_PARSE_FAILED');
+  const result = await client.request('POST',form.action,
+    {form:form.fields,referer:page.finalUrl,origin:'https://auth.openai.com',accept:'text/html,application/xhtml+xml'});
+  if (result.res.status >= 400) {
+    const error=new Error('SIWC_CONSENT_HTTP_ERROR');error.status=result.res.status;throw error;
+  }
+  if ([307,308].includes(result.res.status)) throw new Error('SIWC_CONSENT_REDIRECT_UNSUPPORTED');
+  if (result.location) {
+    const next=new URL(result.location);
+    if (next.origin !== 'https://auth.openai.com' &&
+        !(next.origin === 'http://127.0.0.1:1455' && next.pathname === '/auth/callback'))
+      throw new Error('SIWC_CONSENT_REDIRECT_INVALID');
+    return client.follow(result.location,{referer:page.finalUrl});
+  }
+  return {finalUrl:form.action,last:result};
+}
 
 async function emailCode() {
   const directory = process.env.OPENAI_SIWC_OTP_IPC;
@@ -68,7 +94,16 @@ function observed(stage, fn) {
 
 export async function loginSIWCPassword(client, options, helpers) {
   const followed = client.follow;
-  client.follow = observed('navigate', followed.bind(client));
+  let consentSubmitted=false;
+  client.follow = observed('navigate', async (...args) => {
+    const page=await followed.apply(client,args);
+    const u=page?.finalUrl ? new URL(page.finalUrl) : null;
+    if (!consentSubmitted && u?.origin === 'https://auth.openai.com' && u.pathname.endsWith('/consent')) {
+      consentSubmitted=true;
+      return observed('consent',submitConsent)(client,page);
+    }
+    return page;
+  });
   const selected = {...helpers};
   for (const [key, stage] of Object.entries({
     authJsonStep: 'username', verifyPassword: 'password',
