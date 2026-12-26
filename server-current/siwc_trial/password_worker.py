@@ -1,0 +1,84 @@
+"""Temporary, explicitly configured runner around the installed SIWC adapter."""
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+
+from official_bind import Handoff, validate_callback
+
+STAGES={'navigate','username','password','totp','workspace','continue','siwc_login'}
+
+
+def diagnostic(raw, returncode):
+    events=[]
+    for line in raw.splitlines():
+        if not line.startswith('[SIWC_DIAG]'):
+            continue
+        try:
+            value=json.loads(line[len('[SIWC_DIAG]'):])
+        except ValueError:
+            continue
+        if value.get('stage') not in STAGES or value.get('result') not in {'started','succeeded','failed'}:
+            continue
+        item={k:value[k] for k in ('stage','result')}
+        if type(value.get('http_status')) is int and 100<=value['http_status']<=599:
+            item['http_status']=value['http_status']
+        events.append(item)
+    code='siwc_protocol_requires_review' if returncode else 'password_flow_completed'
+    for pattern,category in [
+        (r'未找到可用的 Python curl_cffi|No module named .curl_cffi|TOSUB2_PYTHON','password_runtime_dependency_missing'),
+        (r'SIWC_WORKSPACE_MISMATCH','workspace_mismatch'),
+        (r'SIWC_AUTH_URL_INVALID|SIWC_CALLBACK_INVALID','invalid_auth_url_or_callback'),
+        (r'Password was rejected','password_rejected'),
+        (r'2FA key was rejected','totp_rejected'),
+        (r'\b403\b|Forbidden|Cloudflare|PROXY_RISK_CONTROL','siwc_official_security_verification_required'),
+        (r'\b429\b|Too Many Requests','siwc_official_rate_limited'),
+        (r'SIWC_INTERACTION_REQUIRED','browser_interaction_required'),
+        (r'Impersonating .* is not supported|unsupported.*chrome','transport_profile_unsupported'),
+        (r'certificate verify failed|CERTIFICATE_VERIFY_FAILED','tls_certificate_verification_failed'),
+        (r'Proxy connection|proxy connect|CONNECT tunnel failed','assigned_proxy_connection_failed'),
+    ]:
+        if returncode and re.search(pattern,raw,re.I):
+            code=category
+            break
+    return {'returncode':returncode,'reason':code,'events':events[:100]}
+
+
+def password_callback(authorize, rec, entry, proxy, auth_url, transport_python):
+    root=authorize.work(rec)
+    python=Path(transport_python)
+    if not python.is_file():
+        raise Handoff('password_runtime_python_missing')
+    check=subprocess.run([str(python),'-c','import curl_cffi'],capture_output=True,timeout=15)
+    if check.returncode:
+        raise Handoff('password_runtime_dependency_missing')
+    with tempfile.TemporaryDirectory(prefix='password-',dir=root) as directory:
+        directory=Path(directory)
+        script=authorize.prepare_runtime(directory)
+        flow=script.parent/'openai_siwc_password_flow.mjs'
+        flow.rename(flow.with_name('openai_siwc_password_flow_base.mjs'))
+        shutil.copyfile(Path(__file__).with_name('password_observer.mjs'),flow)
+        out=directory/'callback.json'
+        env={k:v for k,v in os.environ.items() if k in ('PATH','LANG','LC_ALL','SSL_CERT_FILE','SSL_CERT_DIR')}
+        env.update(OPENAI_SIWC_AUTH_URL=auth_url,OPENAI_SIWC_EXPECTED_WORKSPACE=rec['workspace'],
+                   CHATGPT_LOGIN_PASSWORD=entry.password,CHATGPT_TOTP_SECRET=entry.mfa_secret,
+                   CHATGPT_PROXY_URL=proxy,CHATGPT_PROXY_MAX_ATTEMPTS='1',
+                   TOSUB2_PYTHON=str(python),NODE_EXECUTABLE=authorize.NODE)
+        try:
+            p=subprocess.run([authorize.NODE,str(script),'--email',entry.email,'--output-mode','sub2api',
+                              '--sub2api-out',str(out),'--sub2api-name','siwc-isolated-trial'],
+                             cwd=directory,env=env,stdin=subprocess.DEVNULL,
+                             capture_output=True,text=True,timeout=600)
+        finally:
+            env.clear()
+        report=diagnostic(p.stdout+'\n'+p.stderr,p.returncode)
+        if not p.returncode and not out.exists():
+            report['reason']='password_callback_file_missing'
+        authorize.pilot.atomic(root/'password-diagnostic.json',report)
+        if p.returncode or not out.exists():
+            raise Handoff(report['reason'])
+        callback=json.loads(out.read_text()).get('siwc_callback_url','')
+        return validate_callback(auth_url,callback)

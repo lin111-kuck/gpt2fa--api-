@@ -1,0 +1,2 @@
+# Only for /opt/sub2api-siwc-pilot-trials/transport-venv, never the normal login venv.
+curl_cffi==0.17.1
