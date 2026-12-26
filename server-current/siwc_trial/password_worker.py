@@ -12,6 +12,23 @@ from official_bind import Handoff, validate_callback
 STAGES={'navigate','username','password','totp','workspace','continue','siwc_login'}
 
 
+def prepare_password_runtime(authorize, directory):
+    script=authorize.prepare_runtime(directory)
+    source=script.read_text()
+    probe='await transport.prepareProxy(proxyTemplate, `${authBase}/`);'
+    if source.count(probe)!=4:
+        raise Handoff('unsupported_password_runtime_preflight_layout')
+    # Connectivity to this exact assigned proxy and SIWC URL was already
+    # checked by initial_probe. Configure it without probing an unrelated
+    # auth homepage or allowing the transport to rotate a proxy session.
+    source=source.replace(probe,'await transport.configure(proxyTemplate, { force: true });')
+    script.write_text(source)
+    flow=script.parent/'openai_siwc_password_flow.mjs'
+    flow.rename(flow.with_name('openai_siwc_password_flow_base.mjs'))
+    shutil.copyfile(Path(__file__).with_name('password_observer.mjs'),flow)
+    return script
+
+
 def diagnostic(raw, returncode):
     events=[]
     for line in raw.splitlines():
@@ -57,10 +74,7 @@ def password_callback(authorize, rec, entry, proxy, auth_url, transport_python):
         raise Handoff('password_runtime_dependency_missing')
     with tempfile.TemporaryDirectory(prefix='password-',dir=root) as directory:
         directory=Path(directory)
-        script=authorize.prepare_runtime(directory)
-        flow=script.parent/'openai_siwc_password_flow.mjs'
-        flow.rename(flow.with_name('openai_siwc_password_flow_base.mjs'))
-        shutil.copyfile(Path(__file__).with_name('password_observer.mjs'),flow)
+        script=prepare_password_runtime(authorize,directory)
         out=directory/'callback.json'
         env={k:v for k,v in os.environ.items() if k in ('PATH','LANG','LC_ALL','SSL_CERT_FILE','SSL_CERT_DIR')}
         env.update(OPENAI_SIWC_AUTH_URL=auth_url,OPENAI_SIWC_EXPECTED_WORKSPACE=rec['workspace'],
