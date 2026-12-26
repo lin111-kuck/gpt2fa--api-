@@ -13,6 +13,15 @@
       "validation": {
         "ops_tests": 11,
         "profile_protocol_tests": 50
+      },
+      "live_verification": {
+        "account_ids": [
+          2047,
+          2048
+        ],
+        "success_count": 0,
+        "result": "plan_downgrade_blocked",
+        "batch": "vip-20261226-150907"
       }
     },
     "profile_worker": {
@@ -93,11 +102,11 @@
     "profile_login/login_vendor/tls_fingerprint.py": "87ad47a236f511bab1a1d0b255d753e2e2137607b15c0e7786d3d646ccaf2705",
     "ops/.gitignore": "6c9f52c200dddab1b7a38eec655a0897630cabd08fa63f9af3b9539422038c7b",
     "ops/README.md": "4b0f2f35abe613317e544feec62801ffa452031c60d7efe7bc7d2c1eb4ad543f",
-    "ops/config/secrets.example.env": "7776520171024a2fd838e3b66d7b8d36de4e429c5c99f1ca55ee37e46393b351",
+    "ops/config/secrets.example.env": "a927d842468e7de8bd59332eca58ab3eea9cdc354d01bb777e92be05c66f382b",
     "ops/services/balance_watch/balance_watch.py": "9c679917521f6fcabc7294012a805d113fc8717ce7cfb90fd20d5ec3c3cae556",
     "ops/services/balance_watch/config.example.json": "b4eaaee25470ca418641516df47cdea437b27f5d7cbadd38ae130977977a2d08",
     "ops/services/daily_relogin/DAILY_REPORT_RULES.md": "29a3d3b46f98be8544008a1eef1f3116bbf413587172241a54154c4f81890036",
-    "ops/services/daily_relogin/config.example.json": "ddda3d80b80984a8bc8f0760e3a54fbe0c105252fad54eb3cd4adaa89412e976",
+    "ops/services/daily_relogin/config.example.json": "6ad74d5c587159f23ffe8a09fed252efc9e2ba28143d8d4a75bda06a73d80bcf",
     "ops/services/daily_relogin/daily_relogin.py": "0d4ec5c9f3110b8dceaa0b462cdd9e18e99d2bd38f22f80ab966376427e6edc8",
     "ops/services/daily_relogin/proxy_failover.py": "a4791981bb72e62fb26a22692171d82f2573e77db6ec7ced9ddefa7a6c0b9ed3",
     "ops/services/daily_relogin/relogin_engine.py": "64f00c87ca335cb8391c70613aac52fcf65dc5d822a1eda53ad09894801a839a",
@@ -121,7 +130,7 @@
     "ops/services/bandwidth_watch/bandwidth_watch.py": "389590e149e57704ff17a512cdb97aa1edc265371fae98beec856cf9233989ad",
     "ops/services/bandwidth_watch/config.example.json": "225be60051c10731704d22c299a2a185cc194fef885598a61645fa509da97788",
     "ops/services/error_watch/AI_ANALYSIS_RULES.md": "67a86e99a79504ec85251776f413cc68afc9e2653df576c884503a8560ea54c0",
-    "ops/services/error_watch/config.example.json": "339c8651c98949d38fcff7c663f6eb8d53b74cd65b6284b499de654324e3b866",
+    "ops/services/error_watch/config.example.json": "d7e211145b76df825ad20a6b75397b21ee2abfeff30d0d35ead5a24760ff465e",
     "ops/services/error_watch/error_watch.py": "0ae57d7f3e04d00cd3a8e2c4db54e0a57af0b93ed8e207f9cd53fc4fcb3140f3",
     "ops/services/error_watch/opencode-runner/opencode.example.json": "10d764e8a22cca681e865a1a23622ee146af95b94e53fc92f177b9d47cbfd7d1",
     "ops/scripts/deploy_156.py": "7afe79677c9a6e2b2a2cd4ffcf8d5b4ab49a7ee4f692745914e08eaa6a7a2535",
