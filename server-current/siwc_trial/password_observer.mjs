@@ -44,6 +44,24 @@ async function submitConsent(client, page) {
   if (form.error) throw new Error(form.error);
   const result = await client.request('POST',form.action,
     {form:form.fields,navigation:true,referer:page.finalUrl,origin:'https://auth.openai.com',accept:'text/html,application/xhtml+xml'});
+  const type=(result.res.headers.get('content-type') || '').split(';')[0].trim();
+  const body=typeof result.text==='string' ? result.text : '';
+  const summary={stage:'consent_response',result:result.res.status<400?'succeeded':'failed',
+    http_status:result.res.status,response_kind:type==='text/html'?'html':type==='application/json'?'json':'other',
+    response_redirect:Boolean(result.location),
+    response_session_expired:/session[_ ]expired|expired[_ ]session|session has expired/i.test(body),
+    response_form_invalid:/invalid[_ ]form|form[_ ]validation|missing[_ ]field|field is required/i.test(body),
+    response_server_error:/internal[_ ]server[_ ]error|unexpected server error|something went wrong/i.test(body)};
+  summary.response_media_type=['text/html','application/json','text/plain','text/x-script','text/x-component','application/octet-stream'].includes(type)?type:type?'unrecognized':'missing';
+  summary.response_body_empty=body.length===0;
+  summary.response_body_bytes=Buffer.byteLength(body,'utf8');
+  summary.response_error_canonical=/^\s*internal server error\s*$/i.test(body);
+  summary.response_script_error=/ErrorResponse|SanitizedError|__type.*Error|Unexpected Server Error/i.test(body);
+  summary.response_form_fields=form.fields.map(([name])=>name).filter(name=>/^[A-Za-z0-9_]{1,64}$/.test(name));
+  summary.response_action_query_keys=[...new URL(form.action).searchParams.keys()].filter(name=>/^[A-Za-z0-9_.-]{1,64}$/.test(name));
+  const decision=form.fields.find(([name])=>name==='pending_agent_registration_decision')?.[1];
+  if(typeof decision==='string' && /^[a-z_]{1,64}$/.test(decision))summary.response_decision=decision;
+  process.stderr.write('[SIWC_DIAG]'+JSON.stringify(summary)+'\n');
   if (result.res.status >= 400) {
     const error=new Error('SIWC_CONSENT_HTTP_ERROR');error.status=result.res.status;throw error;
   }
@@ -81,7 +99,7 @@ async function emailCode() {
 
 function report(stage, result, error, value) {
   const item = {stage, result};
-  const status = Number(error?.status || error?.statusCode || error?.response?.status);
+  const status = Number(error?.status || error?.statusCode || error?.response?.status || /\bHTTP\s+(\d{3})\b/i.exec(error?.message || '')?.[1]);
   if (Number.isInteger(status) && status >= 100 && status <= 599) item.http_status = status;
   if (typeof value?.finalUrl === 'string') {
     try {

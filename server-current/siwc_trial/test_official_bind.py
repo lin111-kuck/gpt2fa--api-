@@ -5,6 +5,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
+import requests
 
 from official_bind import (Handoff, authorize_params, callback_provider,
                            candidate_from_saved, initial_probe, safe_to_restore,
@@ -94,6 +95,32 @@ class BindTests(unittest.TestCase):
         result=initial_probe(AUTH,'http://proxy.invalid',lambda:session)
         self.assertEqual(result['reason'],'official_authorize_rate_limited')
         self.assertEqual(len(session.calls),1)
+
+    def test_network_failure_is_redacted_saved_and_never_replayed(self):
+        cases = [(requests.exceptions.ProxyError, 'proxy_connection'),
+                 (requests.exceptions.SSLError, 'tls'),
+                 (requests.exceptions.ConnectTimeout, 'connect_timeout'),
+                 (requests.exceptions.ReadTimeout, 'read_timeout'),
+                 (requests.exceptions.Timeout, 'timeout'),
+                 (requests.exceptions.ConnectionError, 'connection'),
+                 (requests.RequestException, 'request_error')]
+        for kind, expected in cases:
+            with self.subTest(kind=kind.__name__), tempfile.TemporaryDirectory() as td:
+                session = Session()
+                session.get = Mock(side_effect=kind('secret-password https://example.invalid/?code=secret'))
+                saved = Mock()
+                password = Mock()
+                probe = lambda url, proxy: initial_probe(url, proxy, lambda: session)
+                with patch('official_bind.initial_probe', side_effect=probe):
+                    provider = callback_provider(REC, Path(td), saved, password_flow=password)
+                    with self.assertRaises(Handoff) as caught:
+                        provider(AUTH, 'http://proxy.invalid')
+                self.assertEqual(caught.exception.code, 'official_authorize_network_error')
+                self.assertEqual(saved.call_args.args[1]['network_error_kind'], expected)
+                self.assertNotIn('secret', str(saved.call_args.args[1]))
+                session.get.assert_called_once()
+                password.assert_not_called()
+                self.assertTrue(session.closed)
 
     def test_redirect_to_other_origin_is_never_requested(self):
         session=Session(Response(302,'https://evil.invalid/collect?code=x'))

@@ -11,7 +11,7 @@ import time
 
 from official_bind import Handoff, validate_callback
 
-STAGES={'navigate','username','password','totp','workspace','continue','siwc_login','email','consent'}
+STAGES={'navigate','username','password','totp','workspace','continue','siwc_login','email','consent','consent_response'}
 
 
 def prepare_password_runtime(authorize, directory):
@@ -58,6 +58,19 @@ def diagnostic(raw, returncode):
             item['page_kind']=value['page_kind']
         for field in ('native_form','submit_control'):
             if type(value.get(field)) is bool:item[field]=value[field]
+        if value.get('response_kind') in {'html','json','other'}:item['response_kind']=value['response_kind']
+        for field in ('response_redirect','response_session_expired','response_form_invalid','response_server_error',
+                      'response_body_empty','response_error_canonical','response_script_error'):
+            if type(value.get(field)) is bool:item[field]=value[field]
+        if value.get('response_media_type') in {'text/html','application/json','text/plain','text/x-script','text/x-component','application/octet-stream','missing','unrecognized'}:
+            item['response_media_type']=value['response_media_type']
+        if type(value.get('response_body_bytes')) is int and 0<=value['response_body_bytes']<=4*1024*1024:
+            item['response_body_bytes']=value['response_body_bytes']
+        for field in ('response_form_fields','response_action_query_keys'):
+            if isinstance(value.get(field),list):
+                item[field]=[k for k in value[field][:100] if isinstance(k,str) and re.fullmatch(r'[A-Za-z0-9_.-]{1,64}',k)]
+        if value.get('response_decision') in {'allow','approve','approve_registration','accept','continue','confirm','deny','reject','cancel'}:
+            item['response_decision']=value['response_decision']
         events.append(item)
     code='siwc_protocol_requires_review' if returncode else 'password_flow_completed'
     for pattern,category in [

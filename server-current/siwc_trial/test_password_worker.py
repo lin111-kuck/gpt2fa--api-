@@ -33,6 +33,12 @@ class DiagnosticTests(unittest.TestCase):
         value=diagnostic('[SIWC_DIAG]{"stage":"consent","result":"failed","http_status":500}\nSIWC_CONSENT_HTTP_ERROR',1)
         self.assertEqual(value['reason'],'official_consent_upstream_error')
 
+    def test_consent_response_is_structure_only(self):
+        value=diagnostic('[SIWC_DIAG]{"stage":"consent_response","result":"failed","http_status":500,"response_kind":"html","response_server_error":true,"response_session_expired":false,"response_form_invalid":false,"response_redirect":false,"html":"secret session","cookie":"secret"}',1)
+        self.assertEqual(value['events'][0]['response_kind'],'html')
+        self.assertTrue(value['events'][0]['response_server_error'])
+        self.assertNotIn('secret',str(value))
+
 
 if __name__=='__main__':
     unittest.main()

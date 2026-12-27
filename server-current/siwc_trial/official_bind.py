@@ -109,8 +109,23 @@ def initial_probe(auth_url, proxy, session_factory=requests.Session):
                 raise Handoff('authorization_redirect_requires_browser')
             try:
                 response = session.get(target, timeout=(10, 20), allow_redirects=False)
-            except requests.RequestException:
-                raise Handoff('official_authorize_network_error') from None
+            except requests.RequestException as exc:
+                # Exception messages may contain proxy credentials or OAuth
+                # parameters. Keep only a fixed diagnostic category.
+                category = 'request_error'
+                for kind, label in (
+                        (requests.exceptions.ProxyError, 'proxy_connection'),
+                        (requests.exceptions.SSLError, 'tls'),
+                        (requests.exceptions.ConnectTimeout, 'connect_timeout'),
+                        (requests.exceptions.ReadTimeout, 'read_timeout'),
+                        (requests.exceptions.Timeout, 'timeout'),
+                        (requests.exceptions.ConnectionError, 'connection')):
+                    if isinstance(exc, kind):
+                        category = label
+                        break
+                return {'stage':'siwc_authorize',
+                        'reason':'official_authorize_network_error',
+                        'network_error_kind':category}
             status = response.status_code
             if status == 403:
                 return {'stage':'siwc_authorize', 'http_status':403,
